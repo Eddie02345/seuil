@@ -23,7 +23,16 @@ jobs:
     steps:
       - name: Install build dependencies
         run: |
-          apt-get update
+          # Debian 11 is past regular support; its live security pool no longer
+          # matches the index, so apt returns 404 for the listed versions. Pin
+          # both suites to the archive to keep the glibc 2.31 baseline and a
+          # consistent package set.
+          rm -f /etc/apt/sources.list.d/*
+          printf '%s\n' \
+            'deb http://archive.debian.org/debian bullseye main' \
+            'deb http://archive.debian.org/debian-security bullseye-security main' \
+            > /etc/apt/sources.list
+          apt-get -o Acquire::Check-Valid-Until=false update
           apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl git pkg-config \
             libdbus-1-dev xz-utils
