@@ -43,6 +43,12 @@ const TAP_READ_BYTES: usize = 32 * 1024;
 
 /// Duration bound on one tap read. [FR-018]
 const TAP_READ_TIMEOUT: Duration = Duration::from_millis(20);
+/// How long a tap may deliver no bytes before its samples count as silence.
+///
+/// `parec` buffers, so one poll can legitimately see no bytes while the next
+/// delivers a large chunk. Reusing the last peak across that gap prevents a
+/// buffering artifact from fabricating a playback stop.
+const TAP_STALL_GRACE: Duration = Duration::from_millis(500);
 
 /// Sample rate the tap requests from `parec`. [FR-016]
 const TAP_SAMPLE_RATE: u32 = 48_000;
@@ -363,17 +369,19 @@ async fn probe_sink_inputs(
 fn parse_sink_inputs(text: &str) -> Vec<StreamSample> {
     let mut samples = Vec::new();
     let mut current: Option<StreamSample> = None;
+    let mut state_seen = false;
 
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(value) = trimmed.strip_prefix("Sink Input #") {
             if let Some(sample) = current.take() {
-                samples.push(sample);
+                samples.push(finish_sample(sample, state_seen));
             }
             current = Some(StreamSample {
                 index: value.trim().parse().unwrap_or(0),
                 ..StreamSample::default()
             });
+            state_seen = false;
             continue;
         }
         let Some(sample) = current.as_mut() else {
@@ -382,6 +390,7 @@ fn parse_sink_inputs(text: &str) -> Vec<StreamSample> {
 
         if let Some(value) = trimmed.strip_prefix("State:") {
             sample.state_running = value.trim().eq_ignore_ascii_case("RUNNING");
+            state_seen = true;
         } else if let Some(value) = trimmed.strip_prefix("Corked:") {
             sample.corked = value.trim().eq_ignore_ascii_case("yes");
         } else if let Some(value) = trimmed.strip_prefix("Mute:") {
@@ -398,9 +407,21 @@ fn parse_sink_inputs(text: &str) -> Vec<StreamSample> {
     }
 
     if let Some(sample) = current {
-        samples.push(sample);
+        samples.push(finish_sample(sample, state_seen));
     }
     samples
+}
+
+/// Completes one parsed stream.
+///
+/// PipeWire's `pactl` omits the `State:` line. An uncorked stream is then the
+/// best available "may be playing" signal; the measured peak still decides
+/// activity, so an idle but uncorked stream stays silent. [FR-016]
+fn finish_sample(mut sample: StreamSample, state_seen: bool) -> StreamSample {
+    if !state_seen {
+        sample.state_running = true;
+    }
+    sample
 }
 
 /// Reads the largest channel percentage from a `Volume:` line as a factor.
@@ -526,6 +547,10 @@ struct StreamTap {
     read_buf: Vec<u8>,
     /// Bytes that did not complete an s16 sample on the previous read.
     pending: Vec<u8>,
+    /// Peak from the most recent read that returned bytes.
+    last_peak: f32,
+    /// When the most recent read returned bytes.
+    last_data_at: Option<Instant>,
 }
 
 impl StreamTap {
@@ -553,12 +578,16 @@ impl StreamTap {
             stdout,
             read_buf: vec![0u8; TAP_READ_BYTES],
             pending: Vec::new(),
+            last_peak: f32::NEG_INFINITY,
+            last_data_at: None,
         })
     }
 
     /// Reads the samples that arrived since the last poll and returns their
     /// peak in dBFS. [FR-016]
     async fn sample_peak_dbfs(&mut self) -> std::result::Result<f32, ProbeFailure> {
+        let last_peak = self.last_peak;
+        let last_data_at = self.last_data_at;
         let Some(stdout) = self.stdout.as_mut() else {
             return Err(ProbeFailure::Failed(
                 "the stream tap has no output pipe".into(),
@@ -574,13 +603,27 @@ impl StreamTap {
                 }
                 Ok(Ok(read)) => read,
                 Ok(Err(error)) => return Err(ProbeFailure::Failed(error.to_string())),
-                // No samples within the budget is silence, not a failure.
-                Err(_) => 0,
+                // No bytes yet is a buffering gap, not silence. Reuse the last
+                // peak briefly so a bursty tap cannot fabricate a stop edge.
+                Err(_) => {
+                    return Ok(match last_data_at {
+                        Some(at) if at.elapsed() <= TAP_STALL_GRACE => last_peak,
+                        _ => f32::NEG_INFINITY,
+                    });
+                }
             };
         self.pending.extend_from_slice(&self.read_buf[..read]);
         let complete = self.pending.len() - self.pending.len() % 2;
+        if complete == 0 {
+            return Ok(match last_data_at {
+                Some(at) if at.elapsed() <= TAP_STALL_GRACE => last_peak,
+                _ => f32::NEG_INFINITY,
+            });
+        }
         let peak = peak_dbfs(&self.pending[..complete]);
         self.pending.drain(..complete);
+        self.last_peak = peak;
+        self.last_data_at = Some(Instant::now());
         Ok(peak)
     }
 
@@ -836,5 +879,27 @@ Sink Input #12
         assert!((samples[0].volume - 1.0).abs() < f32::EPSILON);
         assert_eq!(samples[0].media_class, "Stream/Output/Audio");
         assert_eq!(samples[0].media_role, "Game");
+    }
+
+    #[test]
+    fn pipewire_streams_without_a_state_line_are_tap_candidates() {
+        // PipeWire's pactl omits `State:`; the uncorked stream must still be
+        // tapped so the peak can decide whether audio is playing.
+        let text = "\
+Sink Input #7
+\tCorked: no
+\tMute: no
+\tProperties:
+\t\tmedia.class = \"Stream/Output/Audio\"
+\t\tmedia.role = \"Music\"
+";
+        let samples = parse_sink_inputs(text);
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].state_running);
+        assert!(samples[0].is_tap_candidate());
+
+        let corked = text.replace("Corked: no", "Corked: yes");
+        let samples = parse_sink_inputs(&corked);
+        assert!(!samples[0].is_tap_candidate());
     }
 }
