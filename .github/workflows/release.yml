@@ -53,14 +53,16 @@ jobs:
           echo "Container libc:"
           ldd --version | head -n 1
           "$bin" --version
-          ldd "$bin" | tee linkage.txt
+          # Check the binary's direct NEEDED entries, not ldd's transitive
+          # closure: libraries that libdbus itself pulls in are provided by the
+          # target system and are not part of this artifact's linkage contract.
+          readelf -d "$bin" | awk '/\(NEEDED\)/ {print $NF}' | tr -d '[]' | sort -u | tee linkage.txt
           # Basic, glibc 2.31-era libraries only. libssl/libcrypto are absent by
-          # construction because the build keeps rustls; any other library fails
-          # the job rather than shipping an artifact that will not load on
-          # SteamOS. ldd prints the loader line as an absolute path, so each
-          # token is reduced to its basename before the allowlist match.
-          allowed='^(linux-vdso\.so\.1|ld-linux-x86-64\.so\.2|libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libatomic\.so\.1|libdbus-1\.so\.3)$'
-          unexpected="$(awk '{print $1}' linkage.txt | sed 's@^.*/@@' | grep -vE "$allowed" || true)"
+          # construction because the build keeps rustls; any other direct
+          # library fails the job rather than shipping an artifact that will not
+          # load on SteamOS.
+          allowed='^(ld-linux-x86-64\.so\.2|libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libatomic\.so\.1|libdbus-1\.so\.3)$'
+          unexpected="$(grep -vE "$allowed" linkage.txt || true)"
           if [[ -n "$unexpected" ]]; then
             echo "::error::non-basic or OpenSSL linkage: $unexpected"
             exit 1
