@@ -51,7 +51,7 @@ jobs:
           set -euo pipefail
           bin=daemon/target/x86_64-unknown-linux-gnu/release/seuil
           echo "Container libc:"
-          ldd --version | head -n 1
+          ldd --version | sed -n '1p'
           "$bin" --version
           # Check the binary's direct NEEDED entries, not ldd's transitive
           # closure: libraries that libdbus itself pulls in are provided by the
