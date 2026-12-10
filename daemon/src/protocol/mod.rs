@@ -45,8 +45,13 @@ pub fn resolve_format_offset(data: &[u8]) -> Option<usize> {
     [FORMAT_BYTE_OFFSET_PRIMARY, FORMAT_BYTE_OFFSET_ALTERNATE]
         .into_iter()
         .find(|&offset| {
-            data.get(offset)
-                .is_some_and(|byte| matches!(byte & FORMAT_NIBBLE_MASK, FORMAT_LONG | FORMAT_SHORT))
+            data.get(offset).is_some_and(|byte| {
+                let kind = byte & FORMAT_NIBBLE_MASK;
+                // Bit 0 marks the short address format; newer phone firmware
+                // sets the upper bits of the nibble (for example 0x03) while
+                // keeping the short layout.
+                kind == FORMAT_LONG || kind & FORMAT_SHORT != 0
+            })
         })
 }
 

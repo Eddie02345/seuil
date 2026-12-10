@@ -1,6 +1,6 @@
 [package]
 name = "seuil"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "Seuil: pass Galaxy Buds audio between a Samsung phone and Linux over Samsung Continuity"
 license = "GPL-3.0-or-later"
