@@ -39,6 +39,7 @@ use protocol::AudioState;
 
 #[derive(Parser, Debug)]
 #[command(name = "seuil")]
+#[command(version)]
 #[command(about = "Pass Galaxy Buds audio between a Samsung phone and Linux")]
 struct Cli {
     #[command(subcommand)]
@@ -417,7 +418,25 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            Some(ble_event) = ble_rx.recv() => {
+            Some(mut ble_event) = ble_rx.recv() => {
+                // The phone advertises from a rotating BLE privacy address that
+                // BlueZ only resolves when it holds the phone's IRK. When the
+                // payload still proves the account (checksum plus a decrypted
+                // type 1 record), normalize the event onto the configured
+                // identity address so every consumer dials and tracks one peer.
+                if !ble_event.address.eq_ignore_ascii_case(&cli.phone)
+                    && ble_event.device_type == protocol::DeviceType::Phone
+                    && ble::advertisement_checksum_matches(&ble_event.raw_data, &refresh_keys)
+                {
+                    debug!(
+                        advertised = %ble_event.address,
+                        phone = %cli.phone,
+                        "Mapping a phone privacy address to the configured identity"
+                    );
+                    ble_event.address = cli.phone.clone();
+                    ble_event.address_type =
+                        identity_address_type(&transport.adapter, &cli.phone).await;
+                }
                 let action = {
                     let mut sm = state_machine.lock().await;
                     sm.on_ble_event(&ble_event)
@@ -451,7 +470,7 @@ async fn main() -> Result<()> {
                     // [FR-011] Pair and dial only the configured phone, and
                     // only after the account checksum validates.
                     if !ble_event.address.eq_ignore_ascii_case(&cli.phone) {
-                        warn!(
+                        debug!(
                             address = %ble_event.address,
                             "Ignoring a CoC advertisement from an unconfigured address"
                         );
@@ -523,35 +542,39 @@ async fn main() -> Result<()> {
                         }
                         Err(_) => None,
                     };
-                    match fresh_psm {
-                        Some(psm) => {
-                            if psm != cached_psm {
-                                info!(
-                                    address = %event.address,
-                                    cached = cached_psm,
-                                    fresh = psm,
-                                    "Refreshed the CoC PSM from the current advertisement"
-                                );
-                            }
-                            last_coc_target = Some((event.clone(), psm));
-                            info!(
-                                address = %event.address,
-                                psm,
-                                "Retrying the authenticated command channel"
-                            );
-                            maybe_connect_coc(
-                                transport.adapter.clone(),
-                                &event,
-                                psm,
-                                &dial,
-                            )
-                            .await;
-                        }
-                        None => debug!(
+                    // The identity address may not carry the MCF payload in
+                    // BlueZ's cache when the phone advertises under a privacy
+                    // address, so fall back to the PSM that advertisement
+                    // supplied. A rotated PSM arrives with the next accepted
+                    // advertisement and updates `last_coc_target`.
+                    let psm = fresh_psm.unwrap_or(cached_psm);
+                    if fresh_psm.is_some_and(|fresh| fresh != cached_psm) {
+                        info!(
                             address = %event.address,
-                            "No current phone advertisement yet; skipping the L2CAP dial"
-                        ),
+                            cached = cached_psm,
+                            fresh = psm,
+                            "Refreshed the CoC PSM from the current advertisement"
+                        );
+                    } else if fresh_psm.is_none() {
+                        debug!(
+                            address = %event.address,
+                            psm,
+                            "No readable PSM in the current advertisement; retrying with the last observed PSM"
+                        );
                     }
+                    last_coc_target = Some((event.clone(), psm));
+                    info!(
+                        address = %event.address,
+                        psm,
+                        "Retrying the authenticated command channel"
+                    );
+                    maybe_connect_coc(
+                        transport.adapter.clone(),
+                        &event,
+                        psm,
+                        &dial,
+                    )
+                    .await;
                 }
             }
             Some(media_event) = media_rx.recv() => {
@@ -1370,6 +1393,23 @@ fn dial_authentic(
         && ble::advertisement_checksum_matches(&event.raw_data, keys)
 }
 
+/// Address type BlueZ reports for the configured phone.
+///
+/// A dial after a privacy-address advertisement targets the phone's identity
+/// address, whose type can differ from the randomized address in the payload.
+async fn identity_address_type(adapter: &Adapter, phone: &str) -> bluer::AddressType {
+    let Ok(address) = phone.parse::<bluer::Address>() else {
+        return bluer::AddressType::LePublic;
+    };
+    let Ok(device) = adapter.device(address) else {
+        return bluer::AddressType::LePublic;
+    };
+    device
+        .address_type()
+        .await
+        .unwrap_or(bluer::AddressType::LePublic)
+}
+
 /// Removes a channel's map entries when its task ends, including on abort.
 struct ChannelEntryGuard {
     address: String,
@@ -1488,20 +1528,31 @@ async fn maybe_connect_coc(
             return;
         };
 
-        // Try to pair/bond with the device first. The timeout bounds a hung
-        // pairing request.
-        info!(address = %address, "Attempting BLE pairing");
+        // Pair only when the phone is not bonded. Pairing an existing bond
+        // produces "Already Exists" noise and can race a healthy link.
         match adapter.device(peer_address) {
-            Ok(device) => match tokio::time::timeout(PAIR_TIMEOUT, device.pair()).await {
-                Ok(Ok(())) => info!(address = %address, "BLE pairing successful"),
-                Ok(Err(error)) => warn!(address = %address, "BLE pairing failed: {error}"),
-                Err(_) => warn!(
+            Ok(device) => match device.is_paired().await {
+                Ok(true) => debug!(address = %address, "BLE peer already paired; skipping pairing"),
+                Ok(false) => {
+                    info!(address = %address, "Attempting BLE pairing");
+                    match tokio::time::timeout(PAIR_TIMEOUT, device.pair()).await {
+                        Ok(Ok(())) => info!(address = %address, "BLE pairing successful"),
+                        Ok(Err(error)) => {
+                            debug!(address = %address, "BLE pairing failed: {error}")
+                        }
+                        Err(_) => warn!(
+                            address = %address,
+                            timeout = ?PAIR_TIMEOUT,
+                            "BLE pairing timed out"
+                        ),
+                    }
+                }
+                Err(error) => debug!(
                     address = %address,
-                    timeout = ?PAIR_TIMEOUT,
-                    "BLE pairing timed out"
+                    "Could not read the phone pairing state: {error}"
                 ),
             },
-            Err(error) => warn!(
+            Err(error) => debug!(
                 address = %address,
                 "Could not resolve the phone device for pairing: {error}"
             ),
