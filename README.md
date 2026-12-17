@@ -317,6 +317,12 @@ nothing after the ready event, check these on the phone:
 - The phone has been unlocked at least once since boot.
 - The Samsung Continuity service (`com.samsung.android.mcfds`) is running and
   allowed to run in the background.
+- **Call audio** and **Media audio** are off for the Linux machine in the
+  phone's Bluetooth settings (Settings > Connections > Bluetooth > the gear next
+  to the machine; keep it paired). With them on, the phone counts the machine as
+  another headset and declines to take the Buds, and `seuil` logs nothing about
+  it. The phone's `mcfds` log shows `hasHeadset - Other bluetooth device is
+  already connected`.
 - The Buds are connected to the phone before testing the handoff.
 
 The first daemon start can take a few minutes to settle while the phone
