@@ -303,9 +303,23 @@ fn parse_type1_ltv(
 }
 
 /// [FR-011] Whether the advertisement checksum at offset 2 matches the account.
+///
+/// Some phones (seen on a Galaxy S22 Ultra) leave the checksum at `0x00`. Those
+/// are accepted only when the type 1 record deobfuscates with the account key to
+/// a full device context and a dynamic LE PSM. The CoC handshake still
+/// authenticates the peer.
 pub fn advertisement_checksum_matches(data: &[u8], keys: &BleKeyDerivation) -> bool {
-    data.get(CHECKSUM_OFFSET)
-        .is_some_and(|&checksum| keys.checksum_matches(checksum))
+    match data.get(CHECKSUM_OFFSET) {
+        Some(&checksum) if keys.checksum_matches(checksum) => true,
+        Some(0) => {
+            data.starts_with(&[0x02, 0x18])
+                && matches!(
+                    parse_type1_ltv(data, keys),
+                    Some((0x0080..=0x00FF, Some(_), _))
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Derive the scan-side keys used to deobfuscate phone advertisements.
@@ -972,6 +986,38 @@ mod tests {
         for index in 16..advertisement.len() {
             advertisement[index] ^= table[(seed as usize).wrapping_add(index) % table.len()];
         }
+    }
+
+    fn zero_checksum_advertisement(keys: &BleKeyDerivation) -> Vec<u8> {
+        let mut adv = vec![0x02, 0x18, 0x00, 0x01, 0x61];
+        adv.extend_from_slice(&[0xC2, 0x19, 0xF4, 0x17, 0xF5, 0xF3, 0x6A, 0xE0]);
+        adv.extend_from_slice(&[0x21, 0x10, 6]);
+        adv.extend_from_slice(&[0x51, 0x00, 0x80, 0x0A, 0x07, 0x13]);
+        keys.obfuscate(&mut adv, &[]);
+        adv
+    }
+
+    #[test]
+    fn zero_checksum_is_accepted_when_the_account_key_decodes_it() {
+        let keys = scanning_keys(Some(&FINGERPRINT));
+        let adv = zero_checksum_advertisement(&keys);
+
+        assert!(advertisement_checksum_matches(&adv, &keys));
+    }
+
+    #[test]
+    fn zero_checksum_is_rejected_for_another_account() {
+        let keys = scanning_keys(Some(&FINGERPRINT));
+        let adv = zero_checksum_advertisement(&scanning_keys(Some(&[0x22; 16])));
+
+        assert!(!advertisement_checksum_matches(&adv, &keys));
+    }
+
+    #[test]
+    fn zero_checksum_is_rejected_without_a_context_record() {
+        let keys = scanning_keys(Some(&FINGERPRINT));
+
+        assert!(!advertisement_checksum_matches(&[0x02, 0x18, 0x00, 0x01], &keys));
     }
 
     #[test]
