@@ -31,9 +31,11 @@ phone <---------------------------> seuil <-------------------------------------
    (`C=1, T=1`) with the Buds address, advertisement id, and a reason byte
    (media or call); the phone answers `T=2` with a result. Seuil asks for the
    Buds when local playback starts, and releases them when the phone asks.
-4. **Audio.** PipeWire stream state and MPRIS playback status drive the
-   triggers. On a positive answer Seuil pulls the A2DP Sink profile through
-   BlueZ; on a release it pauses MPRIS, drops A2DP/HFP, and answers the phone.
+4. **Audio.** PipeWire stream activity (peak above the threshold across the
+   200 ms window) drives the triggers; MPRIS playback status is a secondary
+   signal and never triggers a handoff on its own. On a positive answer Seuil
+   pulls the A2DP Sink profile through BlueZ; on a release it pauses MPRIS,
+   drops A2DP/HFP, and answers the phone.
 
 The wire format, message ids, and field layouts are documented in
 [`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md).
@@ -43,7 +45,7 @@ The wire format, message ids, and field layouts are documented in
 - **Phone:** any Samsung device running One UI with the Continuity / Auto Switch
   service (`com.samsung.android.mcfds`), signed into a Samsung account.
 - **Buds:** any Auto-Switch-capable Galaxy Buds: Buds+, Buds Live, Buds Pro,
-  Buds2, Buds2 Pro, Buds FE, Buds Core (SM-R410), Buds3, Buds3 Pro.
+  Buds2, Buds2 Pro, Buds FE, Buds Core (SM-R410), Buds3, Buds3 Pro, Buds4 Pro.
 - **Desktop:** Linux with BlueZ, PipeWire/PulseAudio, and a Bluetooth adapter
   that supports LE and A2DP.
 
@@ -57,6 +59,8 @@ The wire format, message ids, and field layouts are documented in
 
 Runtime packages are enough for the prebuilt binaries. Source builds also need
 the build packages; the per-distribution commands below include both.
+
+BlueZ 5.83 or newer is the minimum runtime version.
 
 `sdptool` is optional. It queries the phone's SDP records; without it, the
 daemon skips that check and warns at startup. It ships in
@@ -258,7 +262,10 @@ blocking check failed (the line names the next action), and 2 means doctor
 itself failed. Blocking checks are BlueZ reachability, adapter power, the
 PipeWire socket, credentials, and an observed CoC PSM. The bluetoothd
 experimental flag, the user unit state, and SteamOS detection are advisory and
-never change the exit code.
+never change the exit code. When the daemon's CoC channel is active, the
+`coc-psm` check reports pass with an active-channel note and skips the second
+connect probe; it fails only when no channel is active and the connect probe
+fails.
 
 ## Usage
 
@@ -286,7 +293,12 @@ buds_mac = "11:22:33:44:55:66"
 # adapter = "hci0"
 # device_name = "My PC"  # override the hostname shown on the phone
 # discover = true   # fill missing MACs from the account device list / BlueZ
+# stop_hold_ms = 800  # hold stop transitions in ms; default 800
 ```
+
+`stop_hold_ms` delays a stop edge by that many milliseconds so bursty
+Bluetooth samples do not flap media activity. It defaults to 800 ms and
+applies only to stop transitions; the 200 ms start window is unchanged.
 
 Credentials live beside it as `credentials.json` and `credentials.key` and are
 AES-256-GCM encrypted with a local key.
@@ -304,7 +316,9 @@ AES-256-GCM encrypted with a local key.
 | `os error 107` / `104` on the CoC | The phone closed the app-side socket; check the phone's `mcfds` logcat, then the keepalive and reconnect ticks in the daemon log |
 | `CONTINUITY_MSG_SPP NOT found on phone` | The phone is not exposing the Continuity SPP service yet; see the phone checklist below |
 | Buds never move | BlueZ must see the Buds as paired; the phone must be unlocked once after boot for Auto Switch |
-| No playback trigger | `playerctl -a status` should show `Playing`; browsers keep idle PipeWire nodes, so MPRIS is the reliable signal |
+| No playback trigger | Check that a PipeWire playback stream is RUNNING above the peak threshold (default -60 dBFS) across the 200 ms window; `playerctl -a status` is supplementary and never triggers a handoff alone |
+| Galaxy Buds4 Pro shows only one address, pairs to the wrong one, or reports `BR/EDR not supported` | Pair and select the Classic address; see [Galaxy Buds4 Pro addresses](#galaxy-buds4-pro-addresses) |
+| Phone keeps sending audio to the PC or treats the PC as a speaker/headset | Turn off media audio for the PC on the phone; see [Phone treats the PC as a speaker or headset](#phone-treats-the-pc-as-a-speaker-or-headset) |
 
 ### Phone does not answer
 
@@ -324,12 +338,49 @@ discovers and authenticates the new Linux peer.
 
 Logs: `journalctl --user -u seuil.service -f`.
 
+### Galaxy Buds4 Pro addresses
+
+Galaxy Buds4 Pro expose separate LE and Classic (BR/EDR) Bluetooth addresses.
+The Classic address carries the audio profiles (A2DP and HFP) and the SPP
+control channel, and it is the address Seuil sends in Auto Switch requests,
+so `buds_mac` must be the Classic address. The LE address is what a BLE scan
+shows; an LE-only advertisement can display `BR/EDR not supported`.
+
+A plain `bluetoothctl scan on` followed by `pair` can bond the LE address
+instead of the Classic one, which can prevent A2DP and HFP from connecting.
+In `seuil setup`, select the paired entry with the Classic address, or set it
+in `~/.config/seuil/config.toml`:
+
+```toml
+buds_mac = "11:22:33:44:55:66"  # Classic (BR/EDR) address
+```
+
+If the wrong address is bonded, remove it with `bluetoothctl remove <MAC>`
+and pair the Classic address again.
+
+### Phone treats the PC as a speaker or headset
+
+If the phone routes media or calls to the Linux PC instead of the phone or the
+Buds, turn off audio for the PC on the phone:
+
+1. Open Bluetooth settings on the phone and select the Linux PC entry.
+2. Turn off **Media audio** (audio playback) and, if present, **Calls**
+   (call audio).
+3. Reconnect the phone or start playback again and check the handoff.
+
+Seuil needs only the BLE Continuity connection to the PC; disabling the
+phone-side audio profiles stops the phone from treating the PC as a speaker or
+headset.
+
 ## Development note
 
 Parts of the protocol analysis, this documentation, and the Rust implementation
 were built with an AI-assisted workflow using [OpenCode](https://opencode.ai).
-Every packet structure, cryptographic operation, and audio handoff was reviewed
-and verified live on Linux against physical Samsung hardware before release.
+Claims marked `[VERIFIED]` in
+[`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md) meet that spec's evidence
+standard: reproduced on Linux against physical Samsung hardware, or repeated
+across at least two captures. Details marked `[INFERRED]` or
+`[NEEDS VALIDATION]` remain inferred or need a dedicated capture.
 
 ## Legal
 

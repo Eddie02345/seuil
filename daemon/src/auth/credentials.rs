@@ -294,10 +294,7 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     // [FR-020] A unique temp name means a leftover temp file from a crashed
     // save never blocks a later one, and concurrent writers cannot collide.
     let unique = hex::encode(random_bytes(8));
-    let temp = dir.join(format!(
-        ".{file_name}.{}.{unique}.tmp",
-        std::process::id()
-    ));
+    let temp = dir.join(format!(".{file_name}.{}.{unique}.tmp", std::process::id()));
 
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);

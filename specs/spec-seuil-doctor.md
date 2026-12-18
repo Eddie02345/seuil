@@ -7,9 +7,9 @@
 | **Feature** | seuil doctor diagnostic command |
 | **Parent feature** | None |
 | **Sub-features** | None |
-| **Requirement refs** | BR-003, UR-002, UR-007, FR-001, NFR-005 |
+| **Requirement refs** | BR-003, UR-002, UR-007, UR-011, FR-001, FR-029, NFR-005 |
 | **Feature type** | Functionality |
-| **Status** | Draft |
+| **Status** | Review |
 
 Status values: Draft, Review, Approved, Implemented.
 
@@ -178,3 +178,37 @@ Not applicable: the doctor reads state; it does not subscribe.
 | UR-002 | Output / Outcome | User review of printed lines |
 | BR-003 | Business rules RULE-001 to RULE-004 | Exit-code tests |
 | NFR-005 | Requirement 4 and Output / Outcome | Output format test |
+
+## Change log
+
+### 2026-12-18: Open issue #10 delta (coc-psm active-channel behavior)
+
+**MODIFIED**
+
+- Requirement 3 (Report the PSM as observed) is extended: when the PSM is observed and the daemon reports its channel active, the coc-psm check passes with an active-channel note, the second connect probe is skipped, and the check fails only when no active channel exists and the connect probe fails. The earlier connect-failure scenario now applies only in the no-active-channel case.
+- Business rules: RULE-003 updated so the connect probe runs only when no daemon channel is active.
+
+#### Requirement: coc-psm active-channel result
+
+The doctor SHALL report the coc-psm check as pass with an active-channel note when the PSM is observed and the daemon channel is active, SHALL skip the second connect probe in that case, and SHALL fail only when no active channel exists and the connect probe fails.
+
+##### Scenario: Observed PSM with active daemon channel
+
+- **GIVEN** the PSM is observed and the daemon reports its channel active
+- **WHEN** the user runs `seuil doctor`
+- **THEN** the coc-psm line reports pass with a note that the daemon channel is active
+- **AND** doctor does not open a second connect probe
+- **AND** the exit code is 0 when no blocking check fails
+
+##### Scenario: No active channel and connect succeeds
+
+- **GIVEN** no daemon channel is active and the PSM connect probe succeeds
+- **WHEN** the user runs `seuil doctor`
+- **THEN** the coc-psm line reports pass
+
+##### Scenario: No active channel and connect fails
+
+- **GIVEN** no daemon channel is active and the observed PSM connect probe fails
+- **WHEN** the user runs `seuil doctor`
+- **THEN** the coc-psm line reports a blocking failure naming the connect failure
+- **AND** the exit code is 1

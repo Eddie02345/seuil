@@ -46,3 +46,38 @@ Plan: .agent/main-plan/plan-seuil-steamos-hardening-20261118-2109.md
 
 Decision: Planning-gate reviewer passes and build milestones dispatch when the per-message dispatch ceiling allows (reset by the user's messages); code review gates run inline in the orchestrator with file:line findings recorded per gate, keeping the producing agent separate from the reviewer.
 Plan: .agent/main-plan/plan-seuil-steamos-hardening-20261118-2109.md
+
+## 2026-12-18: Peer NS and AP are network metadata
+
+Decision: In peer device context, NS carries a network-status bitset whose bit 2 indicates Wi-Fi association, and the optional AP byte derives from the Wi-Fi BSSID for Continuity access-point comparison. Earbud-format NS audio-state parsing stays unchanged. This narrows the earlier NS audio-state decision for peer context only.
+Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
+
+## 2026-12-18: Packaged executable path support in setup
+
+Decision: Keep ~/.local/bin as the documented portable default and add packaged-path support so setup writes the running executable path into ExecStart, including /usr/bin/seuil. The ExecStart argument is systemd-quoted as one name with embedded quote and backslash escaping and percent doubled as %%.
+Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
+
+## 2026-12-18: Media stop hold and pactl state parsing
+
+Decision: Add configurable stop_hold_ms defaulting to 800 ms and apply it only to stop transitions so bursty Bluetooth samples do not flap activity. Absent pactl State defaults to running, explicit State is honored, Corked: yes is paused, and explicit non-RUNNING states are inactive. Run pactl with LC_ALL=C. Doctor reports coc-psm pass with an active-channel note when the daemon channel is active and fails only when no channel exists and connect fails.
+Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
+
+## 2026-12-18: Single handoff coordinator authority
+
+Decision: One coordinator owns transfer decisions; watchers deliver observations, the advertiser renders the latest desired state, transport tasks report results, and only the current pending exchange can trigger an A2DP pull. Skip acquisition while Linux holds the Buds audio profile, allow acquisition on a residual generic BlueZ connection, preserve dwell/call handling and pause/profile teardown before a successful release reply, and cover delayed replies, rejection, reconnect, and overlapping requests. A new spec and decision record define the contract.
+Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
+
+## 2026-12-18: CoC readiness and route ownership instrumentation
+
+Decision: Verify socket connectivity and negotiated security before starting the Samsung handshake, force LC_ALL=C for pactl, unify the media stop hold, and add instrumentation for profile ownership and route readiness. Hardware-only transfer, call-priority, and latency checks remain unverified checklist items until run on hardware.
+Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
+
+## 2026-12-18: Setup browser launch and README troubleshooting notes
+
+Decision: Setup spawns xdg-open detached and does not wait for its exit. README Troubleshooting documents Galaxy Buds4 Pro separate LE and Classic addresses and turning off PC audio on the phone.
+Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
+
+## 2026-12-18: BlueZ minimum version
+
+Decision: BlueZ 5.83 is the minimum supported version; correct the stale dependency table in the SteamOS deck spec.
+Plan: .agent/main-plan/plan-open-issues-20261218-1452.md

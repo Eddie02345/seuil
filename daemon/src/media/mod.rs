@@ -11,8 +11,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -26,6 +26,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Poll period. Two samples fit inside the default 200 ms window, and a state
 /// change settles well inside NFR-001's one-second bound. [NFR-001]
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[cfg(not(test))]
+use crate::config::DEFAULT_STOP_HOLD_MS;
+/// The standalone media test harness includes only this module, so it uses
+/// the same default value locally when the config module is absent. [FR-026]
+#[cfg(test)]
+const DEFAULT_STOP_HOLD_MS: u64 = 800;
 
 /// Delay before the supervisor restarts a monitor task that died. [FR-018]
 const SUPERVISOR_RESTART_DELAY: Duration = Duration::from_secs(1);
@@ -76,6 +83,9 @@ pub struct MediaSettings {
     pub threshold_dbfs: f32,
     /// Time the peak must stay above the threshold.
     pub window: Duration,
+    /// Time below the threshold before an active stream reports a stop.
+    /// [FR-026]
+    pub stop_hold: Duration,
     /// Bound on one probe. [FR-018]
     pub probe_timeout: Duration,
 }
@@ -85,6 +95,7 @@ impl Default for MediaSettings {
         Self {
             threshold_dbfs: -60.0,
             window: Duration::from_millis(200),
+            stop_hold: Duration::from_millis(DEFAULT_STOP_HOLD_MS),
             probe_timeout: PROBE_TIMEOUT,
         }
     }
@@ -135,13 +146,11 @@ impl StreamSample {
     /// activity. [FR-016]
     pub fn is_media_stream(&self) -> bool {
         let class = self.media_class.to_ascii_lowercase();
-        let capture = class.contains("/input")
-            || class.contains("capture")
-            || class.contains("source");
+        let capture =
+            class.contains("/input") || class.contains("capture") || class.contains("source");
         let role = self.media_role.to_ascii_lowercase();
-        let communication = role.contains("communication")
-            || role.contains("phone")
-            || role.contains("voice");
+        let communication =
+            role.contains("communication") || role.contains("phone") || role.contains("voice");
         !capture && !communication
     }
 
@@ -184,19 +193,26 @@ impl ActivityWindow {
 
 /// Environment override for the activity probe command.
 ///
-/// [NFR-001] A test harness points this at a script that emits synthetic
-/// `pactl list sink-inputs` text, so the timed one-second settling check can
-/// drive the monitor without a real audio graph.
+/// [NFR-001] Test and debug builds let a harness point this at a script that
+/// emits synthetic `pactl list sink-inputs` text, so the timed one-second
+/// settling check can drive the monitor without a real audio graph. Release
+/// builds ignore the override and always run `pactl`.
+#[cfg(any(test, debug_assertions))]
 const PROBE_COMMAND_ENV: &str = "SEUIL_MEDIA_PROBE";
 
 /// Environment override for the stream tap command.
 ///
-/// [NFR-001] When set, the monitor spawns this script instead of `parec` and
-/// passes the stream index as its argument. The script must keep writing raw
-/// little-endian s16 samples to stdout while the stream is tapped, so the same
-/// monitor logic runs for silent-tab, game-audio, and communication-class
-/// scenarios without a real audio graph.
+/// [NFR-001] In test and debug builds, when set, the monitor spawns this
+/// script instead of `parec` and passes the stream index as its argument. The
+/// script must keep writing raw little-endian s16 samples to stdout while the
+/// stream is tapped, so the same monitor logic runs for silent-tab, game-audio,
+/// and communication-class scenarios without a real audio graph. Release builds
+/// always run `parec`.
+#[cfg(any(test, debug_assertions))]
 const TAP_COMMAND_ENV: &str = "SEUIL_MEDIA_TAP";
+
+/// Longest failure reason included in a log line. [FR-018]
+const MAX_FAILURE_REASON_CHARS: usize = 200;
 
 /// Why the activity probe produced no result. [FR-018]
 #[derive(Debug)]
@@ -206,22 +222,63 @@ enum ProbeFailure {
     Failed(String),
 }
 
+/// Replaces control characters with spaces and bounds a failure reason before
+/// it reaches logs. [FR-018]
+fn sanitize_failure_reason(message: &str) -> String {
+    let mut sanitized = String::new();
+    let mut chars = 0;
+    let mut last_space = false;
+    for ch in message.chars() {
+        if chars >= MAX_FAILURE_REASON_CHARS {
+            sanitized.push_str("...");
+            break;
+        }
+        let replacement = if ch.is_control() { ' ' } else { ch };
+        if replacement == ' ' {
+            if sanitized.is_empty() || last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        sanitized.push(replacement);
+        chars += 1;
+    }
+    sanitized.trim_end().to_string()
+}
+
 impl std::fmt::Display for ProbeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingTool(tool) => write!(f, "{tool} is not installed"),
-            Self::TimedOut(limit) => write!(f, "the activity probe did not answer within {limit:?}"),
-            Self::Failed(message) => write!(f, "{message}"),
+            Self::TimedOut(limit) => {
+                write!(f, "the activity probe did not answer within {limit:?}")
+            }
+            Self::Failed(message) => write!(f, "{}", sanitize_failure_reason(message)),
         }
     }
 }
 
-/// Starts the supervised media monitor.
+/// Starts the supervised media monitor with the configured stop hold.
 ///
 /// [FR-018] The inner monitor task runs under this supervisor. A death is
 /// logged at error level and the monitor restarts after a short delay; the
 /// last activity edge is not replayed on restart.
 pub fn monitor_pipewire(tx: mpsc::Sender<MediaEvent>, settings: MediaSettings) {
+    let stop_hold = settings.stop_hold;
+    monitor_pipewire_with_stop_hold(tx, settings, stop_hold);
+}
+
+/// Starts the supervised media monitor with an explicit stop hold override.
+///
+/// [FR-026] Normal runs take the hold from `MediaSettings`; starts keep the
+/// configured activity window unchanged.
+pub fn monitor_pipewire_with_stop_hold(
+    tx: mpsc::Sender<MediaEvent>,
+    settings: MediaSettings,
+    stop_hold: Duration,
+) {
     tokio::spawn(async move {
         // [FR-018] The last activity verdict survives a monitor restart so a
         // death cannot fabricate a duplicate start or stop edge.
@@ -230,6 +287,7 @@ pub fn monitor_pipewire(tx: mpsc::Sender<MediaEvent>, settings: MediaSettings) {
             let handle = tokio::spawn(run_monitor(
                 tx.clone(),
                 settings,
+                stop_hold,
                 last_active.clone(),
             ));
             match handle.await {
@@ -255,17 +313,23 @@ pub fn monitor_pipewire(tx: mpsc::Sender<MediaEvent>, settings: MediaSettings) {
 async fn run_monitor(
     tx: mpsc::Sender<MediaEvent>,
     settings: MediaSettings,
+    stop_hold: Duration,
     last_active: Arc<AtomicBool>,
 ) -> bool {
     info!(
         threshold_dbfs = settings.threshold_dbfs,
         window_ms = settings.window.as_millis(),
+        stop_hold_ms = stop_hold.as_millis(),
         "Starting the PipeWire activity monitor"
     );
 
     let mut window = ActivityWindow::default();
     let mut taps = TapPool::new();
     let mut probe_healthy = true;
+    // When audio goes to a Bluetooth sink the monitor sees samples in bursts,
+    // so an empty poll is normal. Only report a stop after the stream has
+    // stayed below the threshold for stop_hold. [FR-026]
+    let mut below_since: Option<Instant> = None;
 
     loop {
         let sampled_at = Instant::now();
@@ -275,7 +339,15 @@ async fn run_monitor(
                     info!("The PipeWire activity probe recovered");
                     probe_healthy = true;
                 }
-                let active = window.update(above, sampled_at, settings.window);
+                let started = window.update(above, sampled_at, settings.window);
+                let active = hold_active(
+                    above,
+                    started,
+                    last_active.load(Ordering::Relaxed),
+                    &mut below_since,
+                    sampled_at,
+                    stop_hold,
+                );
                 if active != last_active.load(Ordering::Relaxed) {
                     last_active.store(active, Ordering::Relaxed);
                     let event = if active {
@@ -310,6 +382,37 @@ async fn run_monitor(
     }
 }
 
+/// Applies the start window and stop hold to one sample.
+///
+/// [FR-026|NFR-008] A start needs the full activity window. Once active, a
+/// below-threshold sample holds the active verdict for `stop_hold`, so a bursty
+/// Bluetooth sink does not flap Streaming/Idle. A stop edge fires on the first
+/// sample after the hold expires, bounding stop settling to `stop_hold` plus
+/// one poll interval.
+fn hold_active(
+    above: bool,
+    started: bool,
+    was_active: bool,
+    below_since: &mut Option<Instant>,
+    now: Instant,
+    stop_hold: Duration,
+) -> bool {
+    if above {
+        *below_since = None;
+    }
+    if started {
+        return true;
+    }
+    if !was_active {
+        return false;
+    }
+    if above {
+        return true;
+    }
+    let since = *below_since.get_or_insert(now);
+    now.duration_since(since) < stop_hold
+}
+
 /// Lists the streams, then measures the true peak of each tapped stream.
 ///
 /// [FR-016] The activity verdict is peak-based: a stream counts only when its
@@ -326,18 +429,30 @@ async fn evaluate_activity(
 async fn probe_sink_inputs(
     timeout: Duration,
 ) -> std::result::Result<Vec<StreamSample>, ProbeFailure> {
-    let mut command = match std::env::var(PROBE_COMMAND_ENV) {
-        Ok(path) if !path.trim().is_empty() => {
+    #[cfg(any(test, debug_assertions))]
+    {
+        if let Ok(path) = std::env::var(PROBE_COMMAND_ENV)
+            && !path.trim().is_empty()
+        {
             let mut command = tokio::process::Command::new(path);
             command.arg("sink-inputs");
-            command
+            return run_probe_command(command, timeout).await;
         }
-        _ => {
-            let mut command = tokio::process::Command::new("pactl");
-            command.args(["list", "sink-inputs"]);
-            command
-        }
-    };
+    }
+    let mut command = tokio::process::Command::new("pactl");
+    command.args(["list", "sink-inputs"]);
+    run_probe_command(command, timeout).await
+}
+
+/// Runs one probe command with the C locale and parses its stream listing.
+async fn run_probe_command(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+) -> std::result::Result<Vec<StreamSample>, ProbeFailure> {
+    // [FR-038] Force the C locale so pactl field names stay parseable on any
+    // user locale. Drop LANGUAGE too: GNU gettext gives it precedence over
+    // LC_ALL. The probe override sees the same environment.
+    command.env("LC_ALL", "C").env_remove("LANGUAGE");
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| ProbeFailure::TimedOut(timeout))?
@@ -389,9 +504,12 @@ fn parse_sink_inputs(text: &str) -> Vec<StreamSample> {
         };
 
         if let Some(value) = trimmed.strip_prefix("State:") {
+            // [FR-026] An explicit State is honored; any non-RUNNING value is
+            // inactive.
             sample.state_running = value.trim().eq_ignore_ascii_case("RUNNING");
             state_seen = true;
         } else if let Some(value) = trimmed.strip_prefix("Corked:") {
+            // [FR-026] Corked means paused, so it never counts as active media.
             sample.corked = value.trim().eq_ignore_ascii_case("yes");
         } else if let Some(value) = trimmed.strip_prefix("Mute:") {
             sample.muted = value.trim().eq_ignore_ascii_case("yes");
@@ -414,9 +532,10 @@ fn parse_sink_inputs(text: &str) -> Vec<StreamSample> {
 
 /// Completes one parsed stream.
 ///
-/// PipeWire's `pactl` omits the `State:` line. An uncorked stream is then the
-/// best available "may be playing" signal; the measured peak still decides
-/// activity, so an idle but uncorked stream stays silent. [FR-016]
+/// [FR-026] PipeWire's `pactl` omits the `State:` line. An absent State defaults
+/// to running; an explicit State is kept as parsed. An uncorked stream is then
+/// the best available "may be playing" signal, and the measured peak decides
+/// activity, so an idle but uncorked stream stays silent.
 fn finish_sample(mut sample: StreamSample, state_seen: bool) -> StreamSample {
     if !state_seen {
         sample.state_running = true;
@@ -642,26 +761,28 @@ impl StreamTap {
 
 /// Builds the tap command for one stream index and names the tool for errors.
 ///
-/// `SEUIL_MEDIA_TAP` replaces `parec` for the test harness. [NFR-001]
+/// In test and debug builds `SEUIL_MEDIA_TAP` replaces `parec`; release builds
+/// always run `parec`. [NFR-001]
 fn tap_command(index: u32) -> (tokio::process::Command, &'static str) {
-    match std::env::var(TAP_COMMAND_ENV) {
-        Ok(path) if !path.trim().is_empty() => {
+    #[cfg(any(test, debug_assertions))]
+    {
+        if let Ok(path) = std::env::var(TAP_COMMAND_ENV)
+            && !path.trim().is_empty()
+        {
             let mut command = tokio::process::Command::new(path);
             command.arg(index.to_string());
-            (command, "the stream tap command")
-        }
-        _ => {
-            let mut command = tokio::process::Command::new("parec");
-            command.args([
-                format!("--monitor-stream={index}"),
-                "--raw".to_string(),
-                "--format=s16le".to_string(),
-                format!("--rate={TAP_SAMPLE_RATE}"),
-                format!("--channels={TAP_CHANNELS}"),
-            ]);
-            (command, "parec")
+            return (command, "the stream tap command");
         }
     }
+    let mut command = tokio::process::Command::new("parec");
+    command.args([
+        format!("--monitor-stream={index}"),
+        "--raw".to_string(),
+        "--format=s16le".to_string(),
+        format!("--rate={TAP_SAMPLE_RATE}"),
+        format!("--channels={TAP_CHANNELS}"),
+    ]);
+    (command, "parec")
 }
 
 /// Peak amplitude of little-endian signed 16-bit samples as dBFS.
@@ -901,5 +1022,193 @@ Sink Input #7
         let corked = text.replace("Corked: no", "Corked: yes");
         let samples = parse_sink_inputs(&corked);
         assert!(!samples[0].is_tap_candidate());
+    }
+
+    #[test]
+    fn explicit_non_running_state_overrides_the_absent_state_default() {
+        // [FR-026] An absent State defaults to running, but an explicit
+        // SUSPENDED or IDLE state is honored as inactive.
+        for state in ["SUSPENDED", "IDLE", "RUNNING"] {
+            let text = format!(
+                "\
+Sink Input #8
+\tState: {state}
+\tCorked: no
+\tMute: no
+\tProperties:
+\t\tmedia.class = \"Stream/Output/Audio\"
+\t\tmedia.role = \"Music\"
+"
+            );
+            let samples = parse_sink_inputs(&text);
+            assert_eq!(samples.len(), 1);
+            assert_eq!(
+                samples[0].is_tap_candidate(),
+                state == "RUNNING",
+                "State: {state} must be classified correctly"
+            );
+        }
+    }
+
+    #[test]
+    fn corked_stream_is_paused_even_without_a_state_line() {
+        // [FR-026] Corked: yes maps to paused, so it never counts as active
+        // media even when the State line is absent (PipeWire) or RUNNING.
+        for state in [None, Some("RUNNING")] {
+            let state_line = state
+                .map(|value| format!("\tState: {value}\n"))
+                .unwrap_or_default();
+            let text = format!(
+                "\
+Sink Input #9
+{state_line}\tCorked: yes
+\tMute: no
+\tProperties:
+\t\tmedia.class = \"Stream/Output/Audio\"
+\t\tmedia.role = \"Music\"
+"
+            );
+            let samples = parse_sink_inputs(&text);
+            assert_eq!(samples.len(), 1);
+            assert!(samples[0].corked);
+            assert!(!samples[0].is_tap_candidate());
+            assert!(!samples[0].is_active_with_peak(0.0, -60.0));
+        }
+    }
+
+    #[test]
+    fn starts_keep_the_window_and_stops_hold_for_stop_hold() {
+        // [FR-026|NFR-008] A start needs the full 200 ms window. Once active, a
+        // below-threshold sample holds activity until stop_hold expires.
+        let t0 = Instant::now();
+        let window = Duration::from_millis(200);
+        let hold = Duration::from_millis(800);
+        let mut activity = ActivityWindow::default();
+        let mut below_since = None;
+
+        assert!(!hold_active(
+            true,
+            activity.update(true, t0, window),
+            false,
+            &mut below_since,
+            t0,
+            hold,
+        ));
+        assert!(!hold_active(
+            true,
+            activity.update(true, t0 + Duration::from_millis(100), window),
+            false,
+            &mut below_since,
+            t0 + Duration::from_millis(100),
+            hold,
+        ));
+        assert!(hold_active(
+            true,
+            activity.update(true, t0 + Duration::from_millis(200), window),
+            false,
+            &mut below_since,
+            t0 + Duration::from_millis(200),
+            hold,
+        ));
+
+        let stopped = t0 + Duration::from_millis(300);
+        assert!(hold_active(
+            false,
+            activity.update(false, stopped, window),
+            true,
+            &mut below_since,
+            stopped,
+            hold,
+        ));
+        assert!(hold_active(
+            false,
+            false,
+            true,
+            &mut below_since,
+            stopped + Duration::from_millis(799),
+            hold,
+        ));
+        assert!(!hold_active(
+            false,
+            false,
+            true,
+            &mut below_since,
+            stopped + hold,
+            hold,
+        ));
+    }
+
+    #[test]
+    fn activity_resuming_inside_the_stop_hold_clears_the_pending_stop() {
+        // [FR-026] A bursty Bluetooth dip shorter than stop_hold never emits a
+        // stop edge; activity resumes without another edge.
+        let t0 = Instant::now();
+        let window = Duration::from_millis(200);
+        let hold = Duration::from_millis(800);
+        let mut activity = ActivityWindow::default();
+        let mut below_since = None;
+
+        activity.update(true, t0, window);
+        assert!(hold_active(false, false, true, &mut below_since, t0, hold));
+
+        let resumed = t0 + Duration::from_millis(400);
+        assert!(hold_active(
+            true,
+            activity.update(true, resumed, window),
+            true,
+            &mut below_since,
+            resumed,
+            hold,
+        ));
+        assert!(
+            below_since.is_none(),
+            "activity resumed, so no stop is pending"
+        );
+
+        // A later dip starts its own hold window.
+        let stopped = resumed + Duration::from_millis(500);
+        assert!(hold_active(
+            false,
+            false,
+            true,
+            &mut below_since,
+            stopped,
+            hold
+        ));
+        assert!(hold_active(
+            false,
+            false,
+            true,
+            &mut below_since,
+            stopped + Duration::from_millis(799),
+            hold,
+        ));
+        assert!(!hold_active(
+            false,
+            false,
+            true,
+            &mut below_since,
+            stopped + hold,
+            hold,
+        ));
+    }
+
+    #[test]
+    fn failure_reason_strips_controls_and_bounds_length() {
+        // [FR-018] Logged probe stderr cannot inject newlines, escape codes,
+        // or unbounded text.
+        let dirty = format!("line1\nline2\t\x1b[31m{}", "x".repeat(300));
+        let clean = sanitize_failure_reason(&dirty);
+        assert!(!clean.chars().any(char::is_control));
+        assert!(clean.chars().count() <= MAX_FAILURE_REASON_CHARS + 3);
+        assert!(clean.ends_with("..."));
+    }
+
+    #[test]
+    fn default_media_settings_carry_the_800ms_stop_hold() {
+        assert_eq!(
+            MediaSettings::default().stop_hold,
+            Duration::from_millis(800)
+        );
     }
 }

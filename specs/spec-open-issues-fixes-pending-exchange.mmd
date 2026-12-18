@@ -1,0 +1,22 @@
+sequenceDiagram
+  participant P as Phone
+  participant C as Handoff coordinator
+  participant T as Transport task
+  participant A as A2DP pull
+  P->>C: handoff request (pending exchange created)
+  C->>T: exchange dispatched
+  alt successful reply for current exchange
+    T->>C: successful reply (delayed, exchange still current)
+    C->>C: complete and clear the exchange (atomic, before pull dispatch)
+    C->>A: pull A2DP exactly once
+  else duplicate success reply
+    T->>C: second success reply for the cleared exchange
+    C-->>A: ignored, no second pull
+  else rejected reply
+    T->>C: rejection
+    C-->>A: no pull; pending exchange cleared
+  else reconnect before reply
+    Note over C: reconnect invalidates the old exchange
+    T->>C: stale reply after reconnect
+    C-->>A: ignored; only a current exchange may pull
+  end

@@ -6,10 +6,10 @@
 |---|---|
 | **Feature** | BLE, L2CAP CoC, and SPP transport lifecycle hardening |
 | **Parent feature** | None |
-| **Sub-features** | None |
-| **Requirement refs** | BR-001, BR-005, UR-003, UR-005, FR-008, FR-009, FR-010, FR-011, FR-012, FR-013, FR-014, FR-015, NFR-003, NFR-004 |
+| **Sub-features** | spec-media-activity-filtering.md, spec-credential-config-integrity.md, spec-hardening-test-suite.md, spec-open-issues-fixes.md |
+| **Requirement refs** | BR-001, BR-005, UR-003, UR-005, FR-008, FR-009, FR-010, FR-011, FR-012, FR-013, FR-014, FR-015, FR-031, FR-037, FR-039, NFR-003, NFR-004, NFR-010 |
 | **Feature type** | Architecture |
-| **Status** | Draft |
+| **Status** | Review |
 
 Status values: Draft, Review, Approved, Implemented.
 
@@ -340,6 +340,7 @@ Not applicable: the system runs on one Linux host.
 | Media activity filtering | spec-media-activity-filtering.md | Consumes handoff triggers from audio state |
 | Credential and config integrity | spec-credential-config-integrity.md | Owns handshake credentials and their lifecycle |
 | Test suite and verification | spec-hardening-test-suite.md | Encodes this spec's scenarios as tests |
+| Open issues fixes (handoff coordinator) | spec-open-issues-fixes.md | Owns the coordinator authority, pending-exchange lifecycle, readiness gate, and instrumentation definitions |
 
 ## Error handling
 
@@ -373,3 +374,57 @@ Not applicable: the system runs on one Linux host.
 | FR-015 | Requirement: Discovery and advertisement supervision | Supervision and restart-hygiene tests |
 | NFR-003 | Non-functional requirements addressed | Malformed-frame test set |
 | NFR-004 | Requirement: Discovery and advertisement supervision (recovery within the bound) | Restart recovery test with the 60 s bound |
+
+## Change log
+
+### 2026-12-18: Open issues #12 and #18 deltas (coordinator authority, readiness gate, instrumentation)
+
+**ADDED**
+
+#### Requirement: CoC readiness gate before the Samsung handshake
+
+The daemon SHALL verify CoC socket connectivity and negotiated security before starting the Samsung handshake and SHALL NOT start the handshake when either check fails.
+
+##### Scenario: Ready channel starts handshake
+
+- **GIVEN** a CoC socket that is connected and has negotiated security
+- **WHEN** the daemon is ready to begin the Samsung handshake
+- **THEN** the handshake starts
+
+##### Scenario: Socket not connected
+
+- **GIVEN** a CoC socket that is not connected
+- **WHEN** the readiness check runs
+- **THEN** the daemon does not start the Samsung handshake and logs the connectivity failure
+
+##### Scenario: Negotiated security missing
+
+- **GIVEN** a CoC socket that is connected but has no negotiated security
+- **WHEN** the readiness check runs
+- **THEN** the daemon does not start the Samsung handshake and logs the security failure
+
+#### Requirement: Observers report, the coordinator decides
+
+Watchers, the advertiser, and transport tasks SHALL deliver observations, render the latest desired state, and report results respectively; none of them SHALL decide a transfer, because transfer decisions belong to the handoff coordinator defined in sub-feature spec-open-issues-fixes.md.
+
+##### Scenario: Component reports instead of deciding
+
+- **GIVEN** a watcher observation, an advertiser state change, or a transport result
+- **WHEN** it reaches the handoff path
+- **THEN** only the coordinator decides the next transfer step
+
+#### Requirement: Profile ownership and route readiness instrumentation
+
+The daemon SHALL emit bounded, human-readable, credential-free records for Buds profile ownership and audio route readiness.
+
+##### Scenario: Ownership and readiness records observed
+
+- **GIVEN** Linux acquires or releases the Buds audio profile, or the audio route transitions between ready and not ready
+- **WHEN** the change occurs
+- **THEN** an observable record states the new owner or readiness state with no account key, token, or certificate
+
+**MODIFIED**
+
+- Components: the Handoff state machine row's decision authority moves to the handoff coordinator (sub-feature spec-open-issues-fixes.md); the state machine keeps dwell timing and call-guard data, and reports transitions to the coordinator.
+- Events: the events table gains `profile.ownership` (new owner and reason; consumers logs and diagnostics) and `route.readiness` (readiness state; consumers logs and diagnostics), both at least once, produced by the instrumentation recorder.
+- Compatibility: the coordinator contract in spec-open-issues-fixes.md stays consistent with the BR/EDR bearer ownership direction and does not duplicate the bearer-ownership work tracked in open PR #20.
