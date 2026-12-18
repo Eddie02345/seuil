@@ -61,11 +61,13 @@ pub async fn register_sdp_record() -> Result<()> {
     let tmp_path = std::env::temp_dir().join(format!(
         "seuil-sdp-{}-{}.xml",
         std::process::id(),
-        hex::encode(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos() as u64)
-            .unwrap_or_default()
-            .to_le_bytes())
+        hex::encode(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos() as u64)
+                .unwrap_or_default()
+                .to_le_bytes()
+        )
     ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -113,10 +115,10 @@ pub async fn query_remote_sdp(address: &str) -> Result<Vec<SdpRecord>> {
     // [FR-013] Distinguish a failing sdptool invocation from a missing tool and
     // from an absent service record.
     if !output.status.success() {
-        let status = output
-            .status
-            .code()
-            .map_or_else(|| "terminated by signal".to_string(), |code| format!("exit code {code}"));
+        let status = output.status.code().map_or_else(
+            || "terminated by signal".to_string(),
+            |code| format!("exit code {code}"),
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         warn!(
             address,

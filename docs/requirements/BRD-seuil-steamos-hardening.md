@@ -1,7 +1,7 @@
 # Seuil SteamOS Hardening Sprint: Business Requirements Document
 
-**Version:** 1.0
-**Date:** 2026-11-18
+**Version:** 1.1
+**Date:** 2026-12-18
 **Author:** [Author]
 **Status:** DRAFT
 
@@ -59,7 +59,7 @@
 
 - Samsung's protocol is proprietary and fixed; the Linux peer adapts to it (docs/decisions/001-samsung-continuity-implementation.md).
 - SteamOS ships an immutable rootfs: nothing may require `steamos-readonly disable` or a pacman toolchain on the target.
-- The install layout stays as documented: binary in `~/.local/bin`, config and credentials in `~/.config/seuil/`, user unit in `~/.config/systemd/user/`.
+- The install layout stays as documented: `~/.local/bin` is the portable default binary path, config and credentials live in `~/.config/seuil/`, and the user unit lives in `~/.config/systemd/user/`. Setup supports packaged executable paths such as `/usr/bin/seuil` by writing the running executable path into unit ExecStart, systemd-quoted as one argument with embedded quotes and backslashes escaped and percent doubled.
 - Since SteamOS 3.6, `/etc` survives updates only via its migration allowlist; any suggested `/etc` change must carry that caveat.
 
 ### 6. Assumptions
@@ -99,3 +99,4 @@
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
 | 1.0 | 2026-11-18 | [Author] | Initial draft from the four audit reports and the settled planning decisions |
+| 1.1 | 2026-12-18 | [Author] | Amended install-layout constraint for packaged executable paths and systemd quoting (delta `BRD-seuil-open-issues.md`) |

@@ -7,9 +7,9 @@
 | **Feature** | SteamOS / Steam Deck install and service support |
 | **Parent feature** | None |
 | **Sub-features** | None |
-| **Requirement refs** | BR-002, UR-001, UR-002, FR-002, FR-003, FR-004, FR-005, FR-006, FR-007, NFR-006 |
+| **Requirement refs** | BR-002, UR-001, UR-002, UR-009, FR-002, FR-003, FR-004, FR-005, FR-006, FR-007, FR-030, NFR-006, NFR-009 |
 | **Feature type** | General (Infrastructure and Tooling) |
-| **Status** | Draft |
+| **Status** | Review |
 
 Status values: Draft, Review, Approved, Implemented.
 
@@ -190,7 +190,7 @@ Not applicable.
 | Dependency | Type | Required | Notes |
 |---|---|---|---|
 | systemd user manager | Runtime | yes | Present on SteamOS for the deck user |
-| BlueZ 5.48 or newer | Runtime | yes | LEAdvertisingManager1 stable; no `-E` needed for current paths |
+| BlueZ 5.83 or newer | Runtime | yes | LEAdvertisingManager1 stable; no `-E` needed for current paths; corrected minimum per NFR-009 (was a stale 5.48 entry) |
 | PipeWire user service | Runtime | yes | Socket under `$XDG_RUNTIME_DIR` |
 | sdptool (bluez-deprecated-tools) | Runtime | no | Degrades with a warning; see FR-004 |
 | pactl, playerctl | Runtime | no | Audio detection degrades without them |
@@ -210,3 +210,49 @@ Not applicable.
 | UR-001 | All requirements | Acceptance walkthrough on SteamOS |
 | BR-002 | All requirements | Path inventory: every writable path under `$HOME` |
 | NFR-006 | Dependencies and Requirement: Portable release artifact | Path inventory plus CI linkage check |
+
+## Change log
+
+### 2026-12-18: Open issues #11 and #18 deltas (ExecStart path safety and BlueZ minimum)
+
+**ADDED**
+
+#### Requirement: ExecStart uses the running executable path, systemd-quoted
+
+Setup SHALL write the running executable path into the user unit ExecStart, supporting packaged `/usr/bin/seuil` and portable `~/.local/bin/seuil`, and SHALL render the path as one systemd-quoted argument with embedded quotes and backslashes escaped and each percent doubled; `~/.local/bin` remains the documented default install path.
+
+##### Scenario: Portable executable path
+
+- **GIVEN** setup runs from `~/.local/bin/seuil`
+- **WHEN** setup writes the user unit
+- **THEN** ExecStart uses the `~/.local/bin/seuil` path
+- **AND** `~/.local/bin` remains the documented default install path
+
+##### Scenario: Packaged executable path
+
+- **GIVEN** setup runs from `/usr/bin/seuil` installed by a package
+- **WHEN** setup writes the user unit
+- **THEN** ExecStart uses `/usr/bin/seuil`
+
+##### Scenario: Path with spaces quoted as one argument
+
+- **GIVEN** the running executable path contains spaces
+- **WHEN** setup writes ExecStart
+- **THEN** the path is systemd-quoted as one argument and the unit starts that executable
+
+##### Scenario: Quotes and backslashes escaped
+
+- **GIVEN** the running executable path contains embedded double quotes or backslashes
+- **WHEN** setup writes ExecStart
+- **THEN** those characters are escaped per systemd unit quoting rules
+
+##### Scenario: Percent doubled for specifier safety
+
+- **GIVEN** the running executable path contains `%`
+- **WHEN** setup writes ExecStart
+- **THEN** each `%` is written as `%%` so systemd does not expand a specifier
+
+**MODIFIED**
+
+- Dependencies: the BlueZ runtime row now states BlueZ 5.83 or newer as the minimum supported version (NFR-009); the previous 5.48 entry was stale and is corrected.
+- Traceability adds: FR-030 to the new ExecStart requirement (ExecStart quoting tests), NFR-009 to the Dependencies table (dependency table review), and UR-009 to the new ExecStart requirement (packaged-path acceptance walkthrough).

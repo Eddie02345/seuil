@@ -88,7 +88,10 @@ pub fn parse_frame(data: &[u8]) -> Option<(u8, Vec<u8>)> {
     // under 3 leave no room for a payload slice and must be rejected before any
     // index arithmetic, never panicking.
     if size < MIN_DECLARED_SIZE {
-        warn!("Frame declares an invalid size {} (minimum {MIN_DECLARED_SIZE})", size);
+        warn!(
+            "Frame declares an invalid size {} (minimum {MIN_DECLARED_SIZE})",
+            size
+        );
         return None;
     }
 

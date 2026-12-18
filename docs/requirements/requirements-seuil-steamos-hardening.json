@@ -1,7 +1,7 @@
 {
   "project_name": "Seuil SteamOS Hardening Sprint",
-  "version": "1.0",
-  "date": "2026-11-18",
+  "version": "1.1",
+  "date": "2026-12-18",
   "status": "draft",
   "requirements": [
     {
@@ -57,10 +57,10 @@
     {
       "id": "UR-001",
       "type": "user",
-      "text": "The Steam Deck user shall be able to install seuil from a prebuilt release artifact into their home directory without a compiler toolchain and have the service start and stay started across Gaming Mode and Desktop Mode switches.",
+      "text": "The Steam Deck user shall be able to install seuil from a prebuilt release artifact into their home directory without a compiler toolchain and have the service start and stay started across Gaming Mode and Desktop Mode switches. The portable ~/.local/bin path stays the documented default, and setup also supports packaged executable paths such as /usr/bin/seuil by writing the running executable path into the unit.",
       "priority": "must",
       "category": null,
-      "stakeholder": "Steam Deck user",
+      "stakeholder": "Steam Deck user and packaged-install user",
       "traces_to": ["BR-002"],
       "scenarios": []
     },
@@ -152,8 +152,14 @@
           "then": "the PSM line reports the observed 0x0081 and notes 128 as the default constant AND the line does not fail merely because the value differs from the default"
         },
         {
+          "name": "PSM check passes with active daemon channel",
+          "given": "the PSM is observed and the daemon reports its channel active",
+          "when": "the user runs seuil doctor",
+          "then": "the PSM line reports pass with a note that the daemon channel is active AND doctor skips the second connect probe AND the exit code is 0 when no blocking check fails"
+        },
+        {
           "name": "PSM check fails on connect failure",
-          "given": "the observed PSM whose CoC connect fails",
+          "given": "no active daemon channel exists and the observed PSM CoC connect fails",
           "when": "the user runs seuil doctor",
           "then": "the PSM check fails naming the connect failure AND the exit code is 1"
         },
@@ -598,7 +604,7 @@
     {
       "id": "FR-016",
       "type": "functional",
-      "text": "The media monitor SHALL treat a stream as active only while it is RUNNING and its peak stays above -60 dBFS across a 200 ms window, SHALL exclude capture-side and communication-class streams, and SHALL expose the threshold and window as config.toml keys with those defaults.",
+      "text": "The media monitor SHALL treat a stream as active only while it is RUNNING and its peak stays above -60 dBFS across a 200 ms window, SHALL parse pactl State with absent defaulting to running, explicit State honored, Corked: yes paused, and other explicit non-RUNNING states inactive, SHALL exclude capture-side and communication-class streams, SHALL expose the threshold and window as config.toml keys with those defaults, and SHALL add a configurable stop_hold_ms defaulting to 800 ms applied only to stop transitions.",
       "priority": "must",
       "category": null,
       "stakeholder": null,
@@ -627,6 +633,18 @@
           "given": "config.toml sets a different threshold or window",
           "when": "the monitor runs",
           "then": "the configured values are used"
+        },
+        {
+          "name": "pactl State parsing",
+          "given": "a Debian 13 pactl sink-input block with no State: line, and blocks with explicit State or Corked: yes",
+          "when": "the monitor parses them",
+          "then": "absent State defaults to running, explicit non-RUNNING states are inactive, and Corked: yes is paused"
+        },
+        {
+          "name": "Bursty stop held for stop_hold_ms",
+          "given": "active media and stop_hold_ms at its 800 ms default",
+          "when": "a stop sample arrives and activity resumes before the hold expires",
+          "then": "no stop edge is emitted AND a sustained stop past the hold emits one stop edge AND the start transition keeps the 200 ms window"
         }
       ]
     },
@@ -918,7 +936,7 @@
     {
       "id": "NFR-001",
       "type": "nonfunctional",
-      "text": "The media monitor SHALL settle an activity-state change within 1 s of the underlying stream change at default settings.",
+      "text": "The media monitor SHALL settle an idle-to-active change within 1 s of the underlying stream change at default settings; stop transitions SHALL settle no later than stop_hold_ms (default 800 ms) plus one poll interval after the underlying stop.",
       "priority": "must",
       "category": "performance",
       "stakeholder": null,
@@ -968,7 +986,7 @@
     {
       "id": "NFR-006",
       "type": "nonfunctional",
-      "text": "All user-installed state SHALL live under $HOME at the settled paths: binary at ~/.local/bin, config and credentials at ~/.config/seuil/, user unit at ~/.config/systemd/user/; any suggested /etc change documents the SteamOS allowlist caveat; the portable artifact runs on glibc 2.31 or newer with no OpenSSL linkage.",
+      "text": "The portable install default SHALL live under $HOME at the settled paths: binary at ~/.local/bin, config and credentials at ~/.config/seuil/, user unit at ~/.config/systemd/user/; setup SHALL also support packaged executable paths such as /usr/bin/seuil by writing the running executable path into unit ExecStart with systemd quoting; any suggested /etc change documents the SteamOS allowlist caveat; the portable artifact runs on glibc 2.31 or newer with no OpenSSL linkage.",
       "priority": "must",
       "category": "portability",
       "stakeholder": null,
@@ -1012,12 +1030,12 @@
     { "requirement_id": "FR-023", "traces_to": ["UR-005", "UR-006", "BR-001", "BR-004"], "verified_by": "lifecycle and reconnect tests plus NFR-004" },
     { "requirement_id": "FR-024", "traces_to": ["UR-007", "BR-003"], "verified_by": "cargo test gate (FR-025)" },
     { "requirement_id": "FR-025", "traces_to": ["UR-007", "BR-003"], "verified_by": "the four cargo gates" },
-    { "requirement_id": "NFR-001", "traces_to": ["FR-016", "BR-005"], "verified_by": "detection latency test with a synthetic stream" },
+    { "requirement_id": "NFR-001", "traces_to": ["FR-016", "BR-005"], "verified_by": "detection latency test with a synthetic stream covering start, stop hold, and poll interval" },
     { "requirement_id": "NFR-002", "traces_to": ["BR-004"], "verified_by": "credential policy review plus output tests" },
     { "requirement_id": "NFR-003", "traces_to": ["BR-001"], "verified_by": "malformed-frame test set" },
     { "requirement_id": "NFR-004", "traces_to": ["FR-009", "FR-023", "BR-001"], "verified_by": "restart recovery test with capped backoff" },
     { "requirement_id": "NFR-005", "traces_to": ["UR-002", "BR-003"], "verified_by": "doctor output and exit-code tests" },
-    { "requirement_id": "NFR-006", "traces_to": ["BR-002"], "verified_by": "path inventory plus CI linkage check" },
+    { "requirement_id": "NFR-006", "traces_to": ["BR-002"], "verified_by": "path inventory, setup path tests, plus CI linkage check" },
     { "requirement_id": "NFR-007", "traces_to": ["UR-007", "BR-003"], "verified_by": "clippy gate exit code" }
   ],
   "out_of_scope": [

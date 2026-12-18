@@ -25,16 +25,19 @@ use anyhow::{Context, Result};
 use bluer::Adapter;
 use clap::Parser;
 use futures::StreamExt;
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use handoff::{DevicePriority, HandoffAction, HandoffConfig, HandoffStateMachine};
+use handoff::{
+    CallStateObservation, CoordinatorEffect, DevicePriority, HandoffAction, HandoffConfig,
+    HandoffCoordinator, MediaObservation, ProfileOwnershipObservation, SwitchReason,
+};
 use protocol::AudioState;
 
 #[derive(Parser, Debug)]
@@ -116,6 +119,314 @@ enum Commands {
     },
 }
 
+/// Observation delivered by the Buds ownership watcher. [FR-031]
+struct BudsObservation {
+    connected: bool,
+    record: Option<ble::BudsAdRecord>,
+    profile: ProfileOwnershipObservation,
+    reason: &'static str,
+}
+
+/// Completion report from a phone command-channel transport task. [FR-031]
+enum ChannelReport {
+    Connected { address: String },
+    Closed { address: String },
+}
+
+/// Runtime handles used while executing coordinator effects.
+struct EffectContext {
+    adapter: Option<Arc<Adapter>>,
+    buds_address: Option<[u8; 6]>,
+    spp_tx: mpsc::Sender<rfcomm::SppCommand>,
+    command_channels: CommandChannels,
+    advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
+    local_playback: Arc<AtomicBool>,
+    dry_run: bool,
+    response_peer: Option<String>,
+}
+
+/// Peer network metadata summary for one BLE observation. [FR-035]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerNetworkObservation {
+    network_status: u8,
+    wifi_associated: bool,
+    access_point: Option<u8>,
+    same_access_point: Option<bool>,
+}
+
+fn peer_network_observation(
+    event: &ble::BleAdvEvent,
+    local_wifi_bssid: Option<[u8; 6]>,
+) -> Option<PeerNetworkObservation> {
+    let transmitted = event.peer_network(None)?;
+    let same_access_point = local_wifi_bssid.map(|bssid| {
+        let expected_ap = protocol::derive_peer_ap_from_bssid(&bssid);
+        event
+            .peer_network(Some(&bssid))
+            .is_some_and(|derived| derived.access_point == Some(expected_ap))
+            && transmitted.access_point == Some(expected_ap)
+    });
+    Some(PeerNetworkObservation {
+        network_status: transmitted.network_status,
+        wifi_associated: transmitted.wifi_associated(),
+        access_point: transmitted.access_point,
+        same_access_point,
+    })
+}
+
+fn media_observation(event: &media::MediaEvent) -> MediaObservation {
+    match event {
+        media::MediaEvent::AudioStarted { .. } => MediaObservation::AudioStarted,
+        media::MediaEvent::AudioStopped { .. } => MediaObservation::AudioStopped,
+        media::MediaEvent::PlayerStateChanged { playing, .. } => {
+            MediaObservation::PlayerPlaying(*playing)
+        }
+    }
+}
+
+fn next_hfp_call_observation(
+    previous: &mut Option<bool>,
+    hfp_call: bool,
+) -> Option<CallStateObservation> {
+    match previous {
+        None => {
+            *previous = Some(hfp_call);
+            hfp_call.then_some(CallStateObservation::Active)
+        }
+        Some(last) if *last != hfp_call => {
+            *previous = Some(hfp_call);
+            Some(if hfp_call {
+                CallStateObservation::Active
+            } else {
+                CallStateObservation::Inactive
+            })
+        }
+        _ => None,
+    }
+}
+
+fn apply_channel_report(
+    coordinator: &mut HandoffCoordinator,
+    report: &ChannelReport,
+    local_playback: bool,
+    now: Instant,
+) -> Vec<CoordinatorEffect> {
+    match report {
+        ChannelReport::Closed { address } => {
+            info!(
+                %address,
+                "Phone command channel closed; invalidating the pending exchange"
+            );
+            coordinator.on_channel_closed();
+            Vec::new()
+        }
+        ChannelReport::Connected { address } => {
+            info!(%address, "Phone command channel connected");
+            coordinator.on_channel_reconnected();
+            if local_playback {
+                coordinator.request_acquisition(SwitchReason::Media, now)
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn apply_incoming_command(
+    coordinator: &mut HandoffCoordinator,
+    peer: &str,
+    incoming: ble::coc_session::IncomingCommand,
+    now: Instant,
+) -> Vec<CoordinatorEffect> {
+    match incoming {
+        ble::coc_session::IncomingCommand::BudsSwitchRequest {
+            adv_id,
+            address,
+            reason,
+        } => {
+            info!(
+                peer = %peer,
+                adv_id,
+                reason,
+                address = %hex::encode(address),
+                "Phone requested a Buds handoff"
+            );
+            coordinator.on_phone_switch_request(adv_id, address, reason, now)
+        }
+        ble::coc_session::IncomingCommand::BudsSwitchResponse {
+            result,
+            adv_id,
+            address,
+        } => {
+            info!(
+                peer = %peer,
+                result,
+                adv_id,
+                address = %hex::encode(address),
+                "Phone answered the Buds handoff request"
+            );
+            coordinator.on_phone_switch_response(result, adv_id, address, now)
+        }
+    }
+}
+
+fn apply_buds_observation(
+    coordinator: &mut HandoffCoordinator,
+    observation: BudsObservation,
+    now: Instant,
+) -> Vec<CoordinatorEffect> {
+    coordinator.observe_profile_ownership(observation.profile, observation.reason);
+    coordinator.observe_route_readiness(
+        observation.profile.linux_holds_audio_profile(),
+        observation.reason,
+    );
+    coordinator.observe_buds_connection(
+        observation.connected,
+        observation.record,
+        observation.reason,
+        now,
+    )
+}
+
+/// Shared event-loop handles used to build effect contexts. [FR-031]
+#[derive(Clone)]
+struct EventWiring {
+    adapter: Option<Arc<Adapter>>,
+    buds_address: Option<[u8; 6]>,
+    spp_tx: mpsc::Sender<rfcomm::SppCommand>,
+    command_channels: CommandChannels,
+    local_playback: Arc<AtomicBool>,
+    dry_run: bool,
+}
+
+impl EventWiring {
+    fn effect_context(
+        &self,
+        advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
+        response_peer: Option<String>,
+    ) -> EffectContext {
+        EffectContext {
+            adapter: self.adapter.clone(),
+            buds_address: self.buds_address,
+            spp_tx: self.spp_tx.clone(),
+            command_channels: self.command_channels.clone(),
+            advertiser,
+            local_playback: self.local_playback.clone(),
+            dry_run: self.dry_run,
+            response_peer,
+        }
+    }
+}
+
+async fn handle_ble_event(
+    coordinator: &mut HandoffCoordinator,
+    event: &ble::BleAdvEvent,
+    wiring: &EventWiring,
+    advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
+) {
+    if event.peer_network(None).is_some() {
+        let local_wifi_bssid = read_local_wifi_bssid().await;
+        if let Some(observation) = peer_network_observation(event, local_wifi_bssid) {
+            debug!(
+                address = %event.address,
+                network_status = observation.network_status,
+                wifi_associated = observation.wifi_associated,
+                access_point = ?observation.access_point,
+                same_access_point = ?observation.same_access_point,
+                "Peer network metadata observation"
+            );
+        }
+    }
+    let effects = coordinator.observe_ble_event(event);
+    let ctx = wiring.effect_context(advertiser, None);
+    run_effects(effects, &ctx, coordinator).await;
+}
+
+async fn handle_rfcomm_event(
+    coordinator: &mut HandoffCoordinator,
+    event: &rfcomm::RfcommEvent,
+    wiring: &EventWiring,
+    advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
+) {
+    let effects = coordinator.observe_rfcomm_event(event);
+    let ctx = wiring.effect_context(advertiser, None);
+    run_effects(effects, &ctx, coordinator).await;
+}
+
+async fn handle_incoming_phone_command(
+    coordinator: &mut HandoffCoordinator,
+    peer: &str,
+    incoming: ble::coc_session::IncomingCommand,
+    wiring: &EventWiring,
+    advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
+    now: Instant,
+) {
+    let effects = apply_incoming_command(coordinator, peer, incoming, now);
+    if !effects.is_empty() {
+        let ctx = wiring.effect_context(advertiser, Some(peer.to_string()));
+        run_effects(effects, &ctx, coordinator).await;
+    }
+}
+
+fn apply_hfp_call_transition(
+    coordinator: &mut HandoffCoordinator,
+    previous: &mut Option<bool>,
+    hfp_call: bool,
+) {
+    if let Some(observation) = next_hfp_call_observation(previous, hfp_call) {
+        coordinator.observe_call_state(observation);
+    }
+}
+
+async fn handle_media_event(
+    coordinator: &mut HandoffCoordinator,
+    event: &media::MediaEvent,
+    wiring: &EventWiring,
+    advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
+    now: Instant,
+) {
+    let observation = media_observation(event);
+    if is_playback_start(event) {
+        let _ = refresh_profile_ownership(
+            wiring.adapter.as_ref(),
+            wiring.buds_address,
+            coordinator,
+            "acquisition-trigger",
+        )
+        .await;
+    }
+    let effects = coordinator.observe_media(observation, now);
+    let ctx = wiring.effect_context(advertiser, None);
+    run_effects(effects, &ctx, coordinator).await;
+}
+
+async fn handle_buds_observation(
+    coordinator: &mut HandoffCoordinator,
+    observation: BudsObservation,
+    wiring: &EventWiring,
+    advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
+    now: Instant,
+) {
+    let effects = apply_buds_observation(coordinator, observation, now);
+    let ctx = wiring.effect_context(advertiser, None);
+    run_effects(effects, &ctx, coordinator).await;
+}
+
+async fn handle_channel_report(
+    coordinator: &mut HandoffCoordinator,
+    report: &ChannelReport,
+    wiring: &EventWiring,
+    advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
+    now: Instant,
+) {
+    let local_playback = wiring.local_playback.load(Ordering::Relaxed);
+    let effects = apply_channel_report(coordinator, report, local_playback, now);
+    if !effects.is_empty() {
+        let ctx = wiring.effect_context(advertiser, None);
+        run_effects(effects, &ctx, coordinator).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut cli = Cli::parse();
@@ -155,9 +466,10 @@ async fn main() -> Result<()> {
         cli.buds = file_config.buds_mac.clone().unwrap_or_default();
     }
     if cli.adapter == "hci0"
-        && let Some(adapter) = file_config.adapter.clone() {
-            cli.adapter = adapter;
-        }
+        && let Some(adapter) = file_config.adapter.clone()
+    {
+        cli.adapter = adapter;
+    }
     let discover_buds = file_config.discover;
 
     if cli.auth_login || cli.auth_refresh {
@@ -232,6 +544,10 @@ async fn main() -> Result<()> {
     let (rfcomm_tx, mut rfcomm_rx) = mpsc::channel::<rfcomm::RfcommEvent>(64);
     let (spp_tx, spp_rx) = mpsc::channel::<rfcomm::SppCommand>(8);
     let (media_tx, mut media_rx) = mpsc::channel::<media::MediaEvent>(32);
+    let (buds_obs_tx, mut buds_obs_rx) = mpsc::channel::<BudsObservation>(16);
+    // Lossless control reports: a dropped close/open report would skip
+    // coordinator channel invalidation. [FR-033]
+    let (channel_report_tx, mut channel_report_rx) = mpsc::unbounded_channel::<ChannelReport>();
 
     // [FR-013] SPP carries Buds opcodes over an RFCOMM Profile1 handler.
     match cli.buds.parse::<bluer::Address>() {
@@ -251,14 +567,14 @@ async fn main() -> Result<()> {
     let fingerprint = account_fingerprint(&cli);
     let refresh_keys = ble::scanning_keys(fingerprint.as_deref());
 
-    // Initialized handoff state machine
+    // [FR-031] One coordinator owns every handoff transfer decision.
     let config = HandoffConfig {
         phone_address: cli.phone.clone(),
         buds_address: cli.buds.clone(),
         auto_switch_enabled: !cli.monitor_only,
         priority: DevicePriority::PhoneWins,
     };
-    let state_machine = Arc::new(tokio::sync::Mutex::new(HandoffStateMachine::new(config)));
+    let mut coordinator = HandoffCoordinator::new(config, handoff_dwell);
 
     // [FR-014] Command channels keyed by peer address. Map access is a short
     // synchronous lock so no await ever runs with one held.
@@ -273,11 +589,13 @@ async fn main() -> Result<()> {
     let buds_address = match ble::coc_session::parse_address(&cli.buds) {
         Ok(address) => Some(address),
         Err(e) => {
-            warn!("Buds address {:?} is invalid; Auto Switch requests disabled: {e}", cli.buds);
+            warn!(
+                "Buds address {:?} is invalid; Auto Switch requests disabled: {e}",
+                cli.buds
+            );
             None
         }
     };
-    let switch_state = Arc::new(tokio::sync::Mutex::new(SwitchState::default()));
     let local_playback = Arc::new(AtomicBool::new(false));
 
     // Supervised transport sessions: scan, advertiser, and Buds ownership watch.
@@ -289,10 +607,17 @@ async fn main() -> Result<()> {
         buds_address,
         command_channels.clone(),
         channel_tasks.clone(),
-        local_playback.clone(),
-        switch_state.clone(),
+        buds_obs_tx,
     );
     transport.start().await?;
+    let mut wiring = EventWiring {
+        adapter: Some(transport.adapter.clone()),
+        buds_address,
+        spp_tx: spp_tx.clone(),
+        command_channels: command_channels.clone(),
+        local_playback: local_playback.clone(),
+        dry_run: cli.dry_run,
+    };
 
     // [FR-009] Suspend/resume and adapter-power supervision.
     let mut lifecycle_rx =
@@ -307,14 +632,11 @@ async fn main() -> Result<()> {
         inflight: inflight_dials,
         attempts: dial_attempts,
         incoming: command_in_tx.clone(),
-        buds_address,
-        local_playback: local_playback.clone(),
-        switch_state: switch_state.clone(),
+        reports: channel_report_tx,
         timeouts: channel_timeouts,
         peer_limit,
         backoff_start,
         backoff_cap,
-        dwell: handoff_dwell,
         handshake_failures: Arc::new(AtomicU32::new(0)),
     };
 
@@ -331,8 +653,19 @@ async fn main() -> Result<()> {
     reconnect_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconnect_timer.tick().await;
 
+    // [FR-036] Explicit HFP/SCO call-state watcher: call state comes from the
+    // real call transport, never from peer NS or audio-state bytes.
+    let mut call_state_timer = tokio::time::interval(Duration::from_secs(2));
+    call_state_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    call_state_timer.tick().await;
+    let mut last_hfp_call: Option<bool> = None;
+
     // [FR-023] Refresh expiring tokens in the background without user action.
-    spawn_token_refresh(cli.auth_server.clone(), cli.adapter.clone(), cli.bt_address.clone());
+    spawn_token_refresh(
+        cli.auth_server.clone(),
+        cli.adapter.clone(),
+        cli.bt_address.clone(),
+    );
 
     // Start media monitor
     // [FR-016] Threshold and window come from config.toml; the monitor is
@@ -342,6 +675,7 @@ async fn main() -> Result<()> {
         media::MediaSettings {
             threshold_dbfs: file_config.media_threshold_dbfs(),
             window: file_config.media_window(),
+            stop_hold: file_config.stop_hold(),
             ..media::MediaSettings::default()
         },
     );
@@ -401,6 +735,7 @@ async fn main() -> Result<()> {
                     LifecycleEvent::AdapterAvailable(adapter) => {
                         info!("Bluetooth adapter available again; re-initializing transport");
                         transport.replace_adapter(adapter);
+                        wiring.adapter = Some(transport.adapter.clone());
                         if restart_transport_with_backoff(&mut transport).await {
                             transport_active = true;
                             if let Some((event, psm)) = last_coc_target.clone()
@@ -437,35 +772,16 @@ async fn main() -> Result<()> {
                     ble_event.address_type =
                         identity_address_type(&transport.adapter, &cli.phone).await;
                 }
-                let action = {
-                    let mut sm = state_machine.lock().await;
-                    sm.on_ble_event(&ble_event)
-                };
-                // [FR-017] The phone reports the call ended when its audio
-                // state goes idle; the Buds reporting a disconnect also ends
-                // the call. A call guard is never cleared by a timed lock.
-                let call_ended = (ble_event.audio_state == AudioState::Idle
-                    && ble_event.address.eq_ignore_ascii_case(&cli.phone))
-                    || (ble_event.audio_state == AudioState::Disconnected
-                        && ble_event.address.eq_ignore_ascii_case(&cli.buds));
-                if call_ended {
-                    let mut state = switch_state.lock().await;
-                    if state.call.call_active() {
-                        state.call.call_ended();
-                        info!("Phone call ended; media-reason handoffs are allowed again");
-                    }
-                }
-                // Release the state-machine lock before the handoff work runs.
-                if let Some(action) = action {
-                    handle_action(
-                        action,
-                        &cli.dry_run,
-                        &spp_tx,
-                        &transport.adapter,
-                        buds_address,
-                    )
-                    .await;
-                }
+                // [FR-035][FR-031] The watcher delivers the observation; the
+                // coordinator alone decides any transfer. [FR-036] Call policy
+                // is never inferred from BLE audio-state or peer NS bytes.
+                handle_ble_event(
+                    &mut coordinator,
+                    &ble_event,
+                    &wiring,
+                    transport.advertiser_sender(),
+                )
+                .await;
                 if let Some(psm) = ble_event.coc_psm {
                     // [FR-011] Pair and dial only the configured phone, and
                     // only after the account checksum validates.
@@ -492,32 +808,29 @@ async fn main() -> Result<()> {
                 }
             }
             Some(rfcomm_event) = rfcomm_rx.recv() => {
-                let action = {
-                    let mut sm = state_machine.lock().await;
-                    sm.on_rfcomm_event(&rfcomm_event)
-                };
-                if let Some(action) = action {
-                    handle_action(
-                        action,
-                        &cli.dry_run,
-                        &spp_tx,
-                        &transport.adapter,
-                        buds_address,
-                    )
-                    .await;
-                }
+                handle_rfcomm_event(
+                    &mut coordinator,
+                    &rfcomm_event,
+                    &wiring,
+                    transport.advertiser_sender(),
+                )
+                .await;
             }
             Some((peer, incoming)) = command_in_rx.recv() => {
-                if let Some(buds_address) = buds_address {
-                    handle_incoming_command(
-                        &transport.adapter,
-                        buds_address,
-                        &peer,
-                        incoming,
-                        &command_channels,
-                        &switch_state,
-                    )
-                    .await;
+                handle_incoming_phone_command(
+                    &mut coordinator,
+                    &peer,
+                    incoming,
+                    &wiring,
+                    transport.advertiser_sender(),
+                    Instant::now(),
+                )
+                .await;
+            }
+            _ = call_state_timer.tick() => {
+                if let Some(buds) = buds_address {
+                    let hfp_call = read_buds_hfp_call_active(wiring.adapter.as_ref(), buds).await;
+                    apply_hfp_call_transition(&mut coordinator, &mut last_hfp_call, hfp_call);
                 }
             }
             _ = reconnect_timer.tick() => {
@@ -578,61 +891,34 @@ async fn main() -> Result<()> {
                 }
             }
             Some(media_event) = media_rx.recv() => {
-                // Mirror the local audio state into the MCF advertisement.
-                let audio_state = match &media_event {
-                    media::MediaEvent::AudioStarted { .. } => Some(AudioState::Streaming),
-                    media::MediaEvent::AudioStopped { .. } => Some(AudioState::Idle),
-                    media::MediaEvent::PlayerStateChanged { playing, .. } => Some(
-                        if *playing {
-                            AudioState::Streaming
-                        } else {
-                            AudioState::Idle
-                        },
-                    ),
-                };
-                if let Some(state) = audio_state {
-                    // Track playback even while advertising is torn down.
-                    local_playback.store(
-                        matches!(state, AudioState::Streaming),
-                        Ordering::Relaxed,
-                    );
-                    if let Some(tx) = transport.advertiser_sender() {
-                        let _ = tx.try_send(ble::AdvUpdate::Audio(state));
-                    }
-                }
-                // Ask the phone to hand the Buds over when Linux starts playing.
-                if is_playback_start(&media_event)
-                    && let Some(buds_address) = buds_address {
-                        request_buds_switch(
-                            &transport.adapter,
-                            buds_address,
-                            &command_channels,
-                            &switch_state,
-                            handoff_dwell,
-                        )
-                        .await;
-                    }
-                let action = {
-                    let mut sm = state_machine.lock().await;
-                    match &media_event {
-                        media::MediaEvent::AudioStarted { .. } => sm.on_local_media_start(),
-                        media::MediaEvent::AudioStopped { .. } => sm.on_local_media_stop(),
-                        media::MediaEvent::PlayerStateChanged { playing: false, .. } => {
-                            sm.on_local_media_stop()
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some(action) = action {
-                    handle_action(
-                        action,
-                        &cli.dry_run,
-                        &spp_tx,
-                        &transport.adapter,
-                        buds_address,
-                    )
-                    .await;
-                }
+                handle_media_event(
+                    &mut coordinator,
+                    &media_event,
+                    &wiring,
+                    transport.advertiser_sender(),
+                    Instant::now(),
+                )
+                .await;
+            }
+            Some(observation) = buds_obs_rx.recv() => {
+                handle_buds_observation(
+                    &mut coordinator,
+                    observation,
+                    &wiring,
+                    transport.advertiser_sender(),
+                    Instant::now(),
+                )
+                .await;
+            }
+            Some(report) = channel_report_rx.recv() => {
+                handle_channel_report(
+                    &mut coordinator,
+                    &report,
+                    &wiring,
+                    transport.advertiser_sender(),
+                    Instant::now(),
+                )
+                .await;
             }
             else => {
                 info!("All event channels closed, exiting");
@@ -757,11 +1043,7 @@ async fn run_auth(cli: &Cli) -> Result<()> {
 /// Checks in the background whether the enrolled Samsung certificate's
 /// `device_name` differs from `auth::local_device_name()`, and refreshes the
 /// certificate automatically when it does.
-fn spawn_device_name_sync(
-    auth_server: String,
-    adapter: String,
-    bt_address: Option<String>,
-) {
+fn spawn_device_name_sync(auth_server: String, adapter: String, bt_address: Option<String>) {
     let Ok(Some(stored)) = auth::Credentials::load() else {
         return;
     };
@@ -1043,48 +1325,13 @@ const A2DP_PULL_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// A2DP Sink profile UUID (`0000110b-...`), the audio link the Buds use.
 const A2DP_SINK_UUID: &str = "0000110b-0000-1000-8000-00805f9b34fb";
+/// A2DP Source profile UUID (`0000110a-...`), also an audio-profile transport.
+const A2DP_SOURCE_UUID: &str = "0000110a-0000-1000-8000-00805f9b34fb";
 
 /// Handsfree profile UUID (`0000111e-...`), disconnected on a call handoff.
 const HFP_UUID: &str = "0000111e-0000-1000-8000-00805f9b34fb";
-
-/// Handoff bookkeeping between local playback and the phone's requests.
-#[derive(Default)]
-struct SwitchState {
-    /// When a handoff was last requested, for the dwell gate.
-    last_request: Option<Instant>,
-    /// Call policy: HFP calls block media-reason requests only. [FR-017]
-    call: handoff::CallGuard,
-}
-
-impl SwitchState {
-    /// True when the dwell since the last handoff request has elapsed.
-    ///
-    /// [FR-010] A request inside the dwell is suppressed and logged as
-    /// dwell-blocked; one at or past the dwell proceeds.
-    fn dwell_elapsed(&self, now: Instant, dwell: Duration) -> bool {
-        self.last_request
-            .is_none_or(|requested| now.duration_since(requested) >= dwell)
-    }
-
-    /// Whether a handoff request of `reason` may proceed now.
-    ///
-    /// [FR-017] A media-reason request is suppressed during an HFP call; a
-    /// call-reason request always proceeds during a call.
-    fn may_request(&self, now: Instant, dwell: Duration, reason: handoff::SwitchReason) -> bool {
-        if reason == handoff::SwitchReason::Media && self.call.blocks_media() {
-            info!("Ignoring local playback start: an HFP call owns the Buds");
-            return false;
-        }
-        if !self.dwell_elapsed(now, dwell) {
-            info!(
-                dwell = ?dwell,
-                "Ignoring local playback start: the handoff dwell has not elapsed (dwell-blocked)"
-            );
-            return false;
-        }
-        true
-    }
-}
+/// Handsfree Audio Gateway profile UUID (`0000111f-...`).
+const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
 
 /// True when a media event starts local playback.
 ///
@@ -1094,57 +1341,68 @@ fn is_playback_start(event: &media::MediaEvent) -> bool {
     matches!(event, media::MediaEvent::AudioStarted { .. })
 }
 
-/// Asks the phone to hand the Buds to this PC.
+/// Dispatches a coordinator-decided switch request to the phone channel(s).
 ///
-/// Skipped while the handoff dwell has not elapsed and while a phone call
-/// session owns the Buds.
-async fn request_buds_switch(
-    adapter: &Arc<Adapter>,
+/// Returns whether at least one open phone channel accepted the request so the
+/// coordinator can clear an undelivered pending exchange. [FR-031]
+async fn dispatch_switch_request(
+    adapter: Option<&Arc<Adapter>>,
+    channels: CommandChannels,
+    adv_id: u16,
     buds_address: [u8; 6],
-    channels: &CommandChannels,
-    state: &Arc<tokio::sync::Mutex<SwitchState>>,
-    dwell: Duration,
-) {
-    let now = Instant::now();
-    {
-        let mut state = state.lock().await;
-        if !state.may_request(now, dwell, handoff::SwitchReason::Media) {
-            return;
-        }
-        // [FR-010] Record the request timestamp so the dwell applies to the
-        // next trigger.
-        state.last_request = Some(now);
+    reason: u8,
+) -> bool {
+    let senders: Vec<_> = lock_or_recover(&channels).values().cloned().collect();
+    if senders.is_empty() {
+        info!("No authenticated phone channel is open for the handoff request");
+        return false;
     }
-
+    let Some(adapter) = adapter else {
+        warn!("No Bluetooth adapter is available for the handoff request");
+        return false;
+    };
     let buds_string = format_address(buds_address);
-    // Do not gate on the local `Connected` property: BlueZ keeps reporting a
-    // partial link after the phone takes the Buds, which blocked every later
-    // request. The phone decides whether to switch, so always ask.
     let Ok(device_address) = buds_string.parse::<bluer::Address>() else {
         warn!(address = %buds_string, "Could not parse the Buds address for a switch request");
-        return;
+        return false;
     };
     if adapter.device(device_address).is_err() {
         warn!(address = %buds_string, "Could not resolve the Buds device for a switch request");
-        return;
+        return false;
     }
 
     let request = ble::coc_session::CommandRequest::BudsSwitch {
-        adv_id: ble::coc_session::advertisement_id(buds_address),
+        adv_id,
         address: buds_address,
-        reason: ble::coc_session::REASON_MEDIA,
+        reason,
     };
-    let senders: Vec<_> = lock_or_recover(channels).values().cloned().collect();
-    if senders.is_empty() {
-        info!("Local playback started, but no authenticated phone channel is open");
-        return;
-    }
+    send_switch_request_to_senders(&senders, request, &buds_string, reason).await
+}
+
+async fn send_switch_request_to_senders(
+    senders: &[mpsc::Sender<ble::coc_session::CommandRequest>],
+    request: ble::coc_session::CommandRequest,
+    buds_string: &str,
+    reason: u8,
+) -> bool {
+    let reason_label = if reason == ble::coc_session::REASON_CALL {
+        "call"
+    } else {
+        "media"
+    };
+    let mut delivered = false;
     for sender in senders {
-        info!(address = %buds_string, "Requesting Buds handoff from the phone (reason: media)");
-        if sender.send(request.clone()).await.is_err() {
-            warn!("Command channel closed while sending the switch request");
+        info!(
+            address = %buds_string,
+            reason = reason_label,
+            "Requesting Buds handoff from the phone"
+        );
+        match sender.send(request.clone()).await {
+            Ok(()) => delivered = true,
+            Err(_) => warn!("Command channel closed while sending the switch request"),
         }
     }
+    delivered
 }
 
 /// Formats a six-byte Bluetooth address for BlueZ calls.
@@ -1219,24 +1477,27 @@ async fn teardown_buds_profiles(adapter: &Arc<Adapter>, buds_address: [u8; 6]) -
 }
 
 /// Pulls the Buds A2DP link to Linux with bounded retries. [FR-019]
-async fn pull_a2dp(adapter: &Arc<Adapter>, buds_address: [u8; 6]) {
+///
+/// Returns whether the profile connect succeeded so the coordinator can mark
+/// the route ready and move to LinuxActive. [FR-031]
+async fn pull_a2dp(adapter: &Arc<Adapter>, buds_address: [u8; 6]) -> bool {
     let buds_string = format_address(buds_address);
     let Ok(device_address) = buds_string.parse::<bluer::Address>() else {
         warn!(
             address = %buds_string,
             "Could not parse the Buds address after a granted handoff"
         );
-        return;
+        return false;
     };
     let Ok(device) = adapter.device(device_address) else {
         warn!(
             address = %buds_string,
             "Could not resolve the Buds device after a granted handoff"
         );
-        return;
+        return false;
     };
     let Ok(uuid) = uuid::Uuid::parse_str(A2DP_SINK_UUID) else {
-        return;
+        return false;
     };
 
     info!(address = %buds_string, "Pulling the Buds A2DP link to Linux");
@@ -1244,7 +1505,7 @@ async fn pull_a2dp(adapter: &Arc<Adapter>, buds_address: [u8; 6]) {
         match tokio::time::timeout(A2DP_PULL_ATTEMPT_TIMEOUT, device.connect_profile(&uuid)).await {
             Ok(Ok(())) => {
                 info!(address = %buds_string, attempt, "Pulled the Buds A2DP link to Linux");
-                return;
+                return true;
             }
             Ok(Err(error)) => warn!(
                 address = %buds_string,
@@ -1266,100 +1527,7 @@ async fn pull_a2dp(adapter: &Arc<Adapter>, buds_address: [u8; 6]) {
         attempts = A2DP_PULL_ATTEMPTS,
         "Giving up on the Buds A2DP pull"
     );
-}
-
-/// Applies Auto Switch traffic from the phone.
-async fn handle_incoming_command(
-    adapter: &Arc<Adapter>,
-    buds_address: [u8; 6],
-    peer: &str,
-    incoming: ble::coc_session::IncomingCommand,
-    channels: &CommandChannels,
-    state: &Arc<tokio::sync::Mutex<SwitchState>>,
-) {
-    match incoming {
-        ble::coc_session::IncomingCommand::BudsSwitchRequest {
-            adv_id,
-            address,
-            reason,
-        } => {
-            info!(
-                peer = %peer,
-                adv_id,
-                reason,
-                address = %hex::encode(address),
-                "Phone requested a Buds handoff"
-            );
-            // [FR-019] Verify the local pause and finish the Buds teardown
-            // before the phone is told the handoff succeeded.
-            let paused = pause_media_verified().await;
-            let torn_down = teardown_buds_profiles(adapter, buds_address).await;
-
-            {
-                let now = Instant::now();
-                let mut state = state.lock().await;
-                state.last_request = Some(now);
-                if handoff::SwitchReason::from_byte(reason) == handoff::SwitchReason::Call {
-                    // [FR-017] Enter the call state on the phone's call-reason
-                    // request; the phone's idle advertisement ends it.
-                    state.call.call_started();
-                    info!(
-                        "Phone call owns the Buds; media-reason handoffs are suppressed until \
-                         the call ends"
-                    );
-                }
-            }
-
-            if !paused {
-                warn!("Local playback did not pause; answering the phone with a failure result");
-            }
-            if !torn_down {
-                warn!(
-                    "Buds profile teardown was incomplete; answering the phone with a failure \
-                     result"
-                );
-            }
-            // [FR-019] The reply reflects a failed pause or teardown.
-            let response = ble::coc_session::CommandRequest::SwitchResponse {
-                result: u8::from(paused && torn_down),
-                adv_id,
-                address,
-            };
-            let sender = lock_or_recover(channels).get(peer).cloned();
-            if let Some(sender) = sender
-                && sender.send(response).await.is_err()
-            {
-                warn!("Command channel closed while acknowledging the handoff");
-            }
-        }
-        ble::coc_session::IncomingCommand::BudsSwitchResponse {
-            result,
-            adv_id,
-            address,
-        } => {
-            info!(
-                peer = %peer,
-                result,
-                adv_id,
-                address = %hex::encode(address),
-                "Phone answered the Buds handoff request"
-            );
-            let reason = {
-                let mut state = state.lock().await;
-                state.call.on_response(adv_id, address, Instant::now())
-            };
-            if result != 1 {
-                warn!(result, "Phone rejected the Buds handoff request");
-                return;
-            }
-            // [FR-019] A call-reason grant leaves the media links alone.
-            if reason == handoff::SwitchReason::Call {
-                info!("Call-reason switch granted; not pulling A2DP to Linux");
-                return;
-            }
-            pull_a2dp(adapter, buds_address).await;
-        }
-    }
+    false
 }
 
 /// Command senders keyed by peer address.
@@ -1410,17 +1578,22 @@ async fn identity_address_type(adapter: &Adapter, phone: &str) -> bluer::Address
         .unwrap_or(bluer::AddressType::LePublic)
 }
 
-/// Removes a channel's map entries when its task ends, including on abort.
+/// Removes a channel's map entries when its task ends, including on abort,
+/// and reports the close so the coordinator can invalidate a pending exchange.
 struct ChannelEntryGuard {
     address: String,
     channels: CommandChannels,
     tasks: ChannelTasks,
+    reports: mpsc::UnboundedSender<ChannelReport>,
 }
 
 impl Drop for ChannelEntryGuard {
     fn drop(&mut self) {
         lock_or_recover(&self.channels).remove(&self.address);
         lock_or_recover(&self.tasks).remove(&self.address);
+        let _ = self.reports.send(ChannelReport::Closed {
+            address: self.address.clone(),
+        });
     }
 }
 
@@ -1445,14 +1618,12 @@ struct DialContext {
     /// Per-peer dial state; the dial task clears it after a successful handshake.
     attempts: Arc<std::sync::Mutex<HashMap<String, DialAttempt>>>,
     incoming: mpsc::Sender<(String, ble::coc_session::IncomingCommand)>,
-    buds_address: Option<[u8; 6]>,
-    local_playback: Arc<AtomicBool>,
-    switch_state: Arc<tokio::sync::Mutex<SwitchState>>,
+    /// Transport completion reports back to the coordinator. [FR-031]
+    reports: mpsc::UnboundedSender<ChannelReport>,
     timeouts: ble::coc_session::ChannelTimeouts,
     peer_limit: usize,
     backoff_start: Duration,
     backoff_cap: Duration,
-    dwell: Duration,
     handshake_failures: Arc<std::sync::atomic::AtomicU32>,
 }
 
@@ -1558,13 +1729,19 @@ async fn maybe_connect_coc(
             ),
         }
 
-        let mut channel = match ble::l2cap::connect_l2cap_coc(&address, address_type, psm).await {
+        let channel = match ble::l2cap::connect_l2cap_coc(&address, address_type, psm).await {
             Ok(channel) => channel,
             Err(error) => {
                 warn!(address = %address, psm, "BLE L2CAP CoC connect failed: {error:#}");
                 return;
             }
         };
+        // [FR-037] Verify socket connectivity and negotiated security before
+        // starting the Samsung handshake; write readiness alone is insufficient.
+        if !channel_ready_for_handshake(&channel, &address, psm) {
+            return;
+        }
+        let mut channel = channel;
         info!(address = %address, psm, "BLE L2CAP CoC ready");
 
         let session_key = match credentials {
@@ -1596,8 +1773,7 @@ async fn maybe_connect_coc(
                     Err(error) => {
                         // [FR-023] Bound the retries and escalate visibly when
                         // the certificate is likely rotated.
-                        let failures =
-                            ctx.handshake_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                        let failures = ctx.handshake_failures.fetch_add(1, Ordering::Relaxed) + 1;
                         warn!(
                             address = %address,
                             attempts = failures,
@@ -1643,6 +1819,7 @@ async fn maybe_connect_coc(
             address: address.clone(),
             channels: ctx.channels.clone(),
             tasks: ctx.channel_tasks.clone(),
+            reports: ctx.reports.clone(),
         };
         let peer = address.clone();
         let incoming = ctx.incoming.clone();
@@ -1662,36 +1839,49 @@ async fn maybe_connect_coc(
                 warn!(address = %peer, "Command channel ended: {error:#}");
             }
         });
-        lock_or_recover(&ctx.channel_tasks).insert(address, task);
-
-        // Catch up when playback already started before the channel opened: the
-        // media event is edge-based, so without this the first handoff after a
-        // daemon start would be skipped.
-        if let Some(buds_address) = ctx.buds_address
-            && ctx.local_playback.load(Ordering::Relaxed) {
-                request_buds_switch(
-                    &adapter,
-                    buds_address,
-                    &ctx.channels,
-                    &ctx.switch_state,
-                    ctx.dwell,
-                )
-                .await;
-            }
+        lock_or_recover(&ctx.channel_tasks).insert(address.clone(), task);
+        // [FR-031] Report the transport result losslessly; the coordinator
+        // decides any catch-up acquisition for playback started before this
+        // channel opened.
+        notify_channel_connected(&ctx.reports, address);
     });
 }
 
-/// Watches the Buds' BlueZ device and mirrors its connection state into the
-/// advertisement. While this PC owns the Buds the type 3 AD record carries the
-/// Buds' advertisement id; when they leave, the record is cleared so the phone
-/// does not keep targeting this PC.
+fn channel_ready_for_handshake(
+    channel: &ble::l2cap::L2capChannel,
+    address: &str,
+    psm: u16,
+) -> bool {
+    let readiness = channel.readiness();
+    if let Err(failure) = readiness.check() {
+        warn!(
+            address = %address,
+            psm,
+            check = %failure,
+            connected = readiness.connected,
+            negotiated_security = ?readiness.negotiated_security,
+            "CoC readiness check failed; not starting the Samsung handshake"
+        );
+        return false;
+    }
+    true
+}
+
+fn notify_channel_connected(reports: &mpsc::UnboundedSender<ChannelReport>, address: String) {
+    if reports.send(ChannelReport::Connected { address }).is_err() {
+        debug!("Coordinator report receiver is gone; channel-open report not delivered");
+    }
+}
+
+/// Watches the Buds' BlueZ device and reports ownership observations.
+///
+/// [FR-031] The watcher only delivers observations. The coordinator decides
+/// the desired type-3 record, local playback pause, dwell, and all transfers.
 async fn watch_buds_ownership(
     adapter: Arc<Adapter>,
     buds_address: bluer::Address,
     adv_id: u16,
-    tx: mpsc::Sender<ble::AdvUpdate>,
-    local_playback: Arc<std::sync::atomic::AtomicBool>,
-    switch_state: Arc<tokio::sync::Mutex<SwitchState>>,
+    tx: mpsc::Sender<BudsObservation>,
 ) {
     use futures::StreamExt;
 
@@ -1709,15 +1899,8 @@ async fn watch_buds_ownership(
         let connected = device.is_connected().await.unwrap_or(false);
         if last != Some(connected) {
             last = Some(connected);
-            let buds = connected.then_some(ble::BudsAdRecord {
-                adv_id,
-                flags: ble::BUDS_AD_FLAGS_CONNECTED,
-            });
-            info!(%buds_address, connected, "Buds ownership changed; updating the advertisement");
-            if !connected {
-                release_local_playback(&local_playback, &switch_state).await;
-            }
-            if tx.send(ble::AdvUpdate::Buds(buds)).await.is_err() {
+            if !report_buds_observation(Some(&adapter), buds_address, adv_id, connected, &tx).await
+            {
                 return;
             }
         }
@@ -1731,22 +1914,17 @@ async fn watch_buds_ownership(
             }
         };
         while let Some(event) = events.next().await {
-            if let bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(connected)) =
-                event
+            if let bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(
+                connected,
+            )) = event
             {
                 if last == Some(connected) {
                     continue;
                 }
                 last = Some(connected);
-                let buds = connected.then_some(ble::BudsAdRecord {
-                    adv_id,
-                    flags: ble::BUDS_AD_FLAGS_CONNECTED,
-                });
-                info!(%buds_address, connected, "Buds ownership changed; updating the advertisement");
-                if !connected {
-                    release_local_playback(&local_playback, &switch_state).await;
-                }
-                if tx.send(ble::AdvUpdate::Buds(buds)).await.is_err() {
+                if !report_buds_observation(Some(&adapter), buds_address, adv_id, connected, &tx)
+                    .await
+                {
                     return;
                 }
             }
@@ -1755,21 +1933,211 @@ async fn watch_buds_ownership(
     }
 }
 
-/// Pauses local playback after the Buds leave this PC, so the next local play
-/// produces a clean `AudioStarted` edge and the dwell gate applies.
-async fn release_local_playback(
-    local_playback: &Arc<std::sync::atomic::AtomicBool>,
-    switch_state: &Arc<tokio::sync::Mutex<SwitchState>>,
-) {
-    if local_playback.swap(false, Ordering::Relaxed) {
-        info!("Buds left Linux; pausing local media to reset the playback edge");
-        if let Err(error) = media::MprisController::pause_all().await {
-            warn!("Could not pause MPRIS players after the Buds left: {error}");
+async fn report_buds_observation(
+    adapter: Option<&Arc<Adapter>>,
+    buds_address: bluer::Address,
+    adv_id: u16,
+    connected: bool,
+    tx: &mpsc::Sender<BudsObservation>,
+) -> bool {
+    let record = connected.then_some(ble::BudsAdRecord {
+        adv_id,
+        flags: ble::BUDS_AD_FLAGS_CONNECTED,
+    });
+    let profile = if connected {
+        read_buds_profile_ownership(adapter, buds_address).await
+    } else {
+        ProfileOwnershipObservation::none()
+    };
+    let reason = "bluez-connected-property";
+    info!(%buds_address, connected, "Buds ownership changed; reporting the observation");
+    tx.send(BudsObservation {
+        connected,
+        record,
+        profile,
+        reason,
+    })
+    .await
+    .is_ok()
+}
+
+/// Refreshes Buds profile ownership and reports it to the coordinator.
+async fn refresh_profile_ownership(
+    adapter: Option<&Arc<Adapter>>,
+    buds_address: Option<[u8; 6]>,
+    coordinator: &mut HandoffCoordinator,
+    reason: &str,
+) -> ProfileOwnershipObservation {
+    let (Some(adapter), Some(buds_address)) = (adapter, buds_address) else {
+        return ProfileOwnershipObservation::none();
+    };
+    let buds_string = format_address(buds_address);
+    let Ok(address) = buds_string.parse::<bluer::Address>() else {
+        return ProfileOwnershipObservation::none();
+    };
+    let observation = read_buds_profile_ownership(Some(adapter), address).await;
+    coordinator.observe_profile_ownership(observation, reason);
+    coordinator.observe_route_readiness(observation.linux_holds_audio_profile(), reason);
+    observation
+}
+
+fn profile_ownership_from_read(
+    buds_address: bluer::Address,
+    result: Result<BluezAudioProfileState, String>,
+) -> ProfileOwnershipObservation {
+    match result {
+        Ok(state) => {
+            ProfileOwnershipObservation::from_observations(true, state.linux_a2dp, state.linux_hfp)
+        }
+        Err(error) => {
+            debug!(%buds_address, "Could not read Buds audio profile ownership: {error}");
+            ProfileOwnershipObservation::from_observations(true, false, false)
         }
     }
-    // [FR-010] The yield folds into the dwell timestamp instead of a separate
-    // cooldown constant.
-    switch_state.lock().await.last_request = Some(Instant::now());
+}
+
+/// Reads the Buds connection and actual BlueZ audio-profile ownership.
+///
+/// [FR-032] A generic BlueZ connection without MediaTransport1 audio transport
+/// records remains a residual connection and does not block acquisition.
+async fn read_buds_profile_ownership(
+    adapter: Option<&Arc<Adapter>>,
+    buds_address: bluer::Address,
+) -> ProfileOwnershipObservation {
+    let Some(adapter) = adapter else {
+        return ProfileOwnershipObservation::none();
+    };
+    let connected = match adapter.device(buds_address) {
+        Ok(device) => device.is_connected().await.unwrap_or(false),
+        Err(_) => false,
+    };
+    if !connected {
+        return ProfileOwnershipObservation::none();
+    }
+    let result = read_bluez_audio_profiles(&buds_address.to_string())
+        .await
+        .map_err(|error| format!("{error:#}"));
+    profile_ownership_from_read(buds_address, result)
+}
+
+/// Observed BlueZ audio profile and HFP/SCO call transport state. [FR-032][FR-036]
+#[derive(Debug, Clone, Copy, Default)]
+struct BluezAudioProfileState {
+    linux_a2dp: bool,
+    linux_hfp: bool,
+    hfp_call_active: bool,
+}
+
+/// Reports whether the Buds HFP/SCO call transport is currently active.
+async fn read_buds_hfp_call_active(adapter: Option<&Arc<Adapter>>, buds_address: [u8; 6]) -> bool {
+    let Some(adapter) = adapter else {
+        return false;
+    };
+    let buds_string = format_address(buds_address);
+    let Ok(address) = buds_string.parse::<bluer::Address>() else {
+        return false;
+    };
+    let connected = match adapter.device(address) {
+        Ok(device) => device.is_connected().await.unwrap_or(false),
+        Err(_) => false,
+    };
+    if !connected {
+        return false;
+    }
+    read_bluez_audio_profiles(&buds_string)
+        .await
+        .map(|state| state.hfp_call_active)
+        .unwrap_or(false)
+}
+
+/// Reads BlueZ MediaTransport1 objects for a remote device address.
+async fn read_bluez_audio_profiles(address: &str) -> Result<BluezAudioProfileState> {
+    let connection = zbus::Connection::system()
+        .await
+        .context("connect to the system bus")?;
+    let proxy = zbus::fdo::ObjectManagerProxy::builder(&connection)
+        .destination("org.bluez")?
+        .path("/")?
+        .build()
+        .await
+        .context("create the BlueZ ObjectManager proxy")?;
+    let objects = proxy
+        .get_managed_objects()
+        .await
+        .context("read BlueZ managed objects")?;
+    let device_suffix = format!("dev_{}", address.replace(':', "_").to_ascii_lowercase());
+    let mut state = BluezAudioProfileState::default();
+    for (_path, interfaces) in objects {
+        let Some(properties) = interfaces
+            .iter()
+            .find(|(name, _)| name.as_ref() == "org.bluez.MediaTransport1")
+            .map(|(_, properties)| properties)
+        else {
+            continue;
+        };
+        let Some(device_path) = properties.get("Device").and_then(owned_value_as_string) else {
+            continue;
+        };
+        if !device_path.to_ascii_lowercase().ends_with(&device_suffix) {
+            continue;
+        }
+        let Some(uuid) = properties.get("UUID").and_then(owned_value_as_string) else {
+            continue;
+        };
+        let uuid = uuid.to_ascii_lowercase();
+        let transport_state = properties
+            .get("State")
+            .and_then(owned_value_as_string)
+            .map(|value| value.to_ascii_lowercase());
+        if uuid == A2DP_SINK_UUID || uuid == A2DP_SOURCE_UUID {
+            state.linux_a2dp = true;
+        }
+        if uuid == HFP_UUID || uuid == HFP_AG_UUID {
+            state.linux_hfp = true;
+            if transport_state
+                .as_deref()
+                .is_some_and(|value| matches!(value, "active" | "pending"))
+            {
+                state.hfp_call_active = true;
+            }
+        }
+    }
+    Ok(state)
+}
+
+/// Parses the connected BSSID from `iw dev` output.
+fn parse_iw_connected_bssid(output: &str) -> Option<[u8; 6]> {
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("Connected to ") else {
+            continue;
+        };
+        let address = rest.split_whitespace().next()?;
+        if let Ok(bytes) = ble::coc_session::parse_address(address) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Reads the local Wi-Fi access point BSSID when a wireless interface is up.
+async fn read_local_wifi_bssid() -> Option<[u8; 6]> {
+    let output = tokio::process::Command::new("iw")
+        .arg("dev")
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_iw_connected_bssid(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn owned_value_as_string(value: &zbus::zvariant::OwnedValue) -> Option<String> {
+    match &**value {
+        zbus::zvariant::Value::Str(text) => Some(text.to_string()),
+        zbus::zvariant::Value::ObjectPath(path) => Some(path.to_string()),
+        _ => None,
+    }
 }
 
 /// Finds a paired BlueZ device whose name mentions the Buds.
@@ -1889,18 +2257,16 @@ fn start_lifecycle_supervisor(
                 return;
             }
         };
-        let mut stream =
-            match zbus::MessageStream::for_match_rule(rule, &connection, Some(8)).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    warn!("Could not watch logind PrepareForSleep: {error}");
-                    return;
-                }
-            };
+        let mut stream = match zbus::MessageStream::for_match_rule(rule, &connection, Some(8)).await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                warn!("Could not watch logind PrepareForSleep: {error}");
+                return;
+            }
+        };
         while let Some(message) = stream.next().await {
-            let start = match message
-                .and_then(|message| message.body().deserialize::<(bool,)>())
-            {
+            let start = match message.and_then(|message| message.body().deserialize::<(bool,)>()) {
                 Ok((start,)) => start,
                 Err(error) => {
                     warn!("Ignoring a malformed logind sleep signal: {error}");
@@ -1965,9 +2331,7 @@ fn start_lifecycle_supervisor(
                         break;
                     }
                     Err(error) => {
-                        warn!(
-                            "Bluetooth re-acquisition failed ({error:#}); retrying in {delay:?}"
-                        );
+                        warn!("Bluetooth re-acquisition failed ({error:#}); retrying in {delay:?}");
                         delay = (delay * 2).min(Duration::from_secs(60));
                     }
                 }
@@ -1990,8 +2354,7 @@ struct TransportSessions {
     buds_address: Option<[u8; 6]>,
     channels: CommandChannels,
     channel_tasks: ChannelTasks,
-    local_playback: Arc<AtomicBool>,
-    switch_state: Arc<tokio::sync::Mutex<SwitchState>>,
+    buds_obs_tx: mpsc::Sender<BudsObservation>,
     epoch: u64,
     scan: Option<JoinHandle<()>>,
     advertiser: Option<(JoinHandle<()>, mpsc::Sender<ble::AdvUpdate>)>,
@@ -2008,8 +2371,7 @@ impl TransportSessions {
         buds_address: Option<[u8; 6]>,
         channels: CommandChannels,
         channel_tasks: ChannelTasks,
-        local_playback: Arc<AtomicBool>,
-        switch_state: Arc<tokio::sync::Mutex<SwitchState>>,
+        buds_obs_tx: mpsc::Sender<BudsObservation>,
     ) -> Self {
         Self {
             adapter,
@@ -2019,8 +2381,7 @@ impl TransportSessions {
             buds_address,
             channels,
             channel_tasks,
-            local_playback,
-            switch_state,
+            buds_obs_tx,
             epoch: 0,
             scan: None,
             advertiser: None,
@@ -2073,13 +2434,11 @@ impl TransportSessions {
         Some((task, tx))
     }
 
-    /// Mirrors Buds ownership into the advertisement's type 3 record.
+    /// Reports Buds ownership observations to the coordinator.
     fn spawn_ownership(&self) -> Option<JoinHandle<()>> {
         let buds_address = self.buds_address?;
-        let tx = self.advertiser_sender()?;
+        let tx = self.buds_obs_tx.clone();
         let adapter = self.adapter.clone();
-        let playback = self.local_playback.clone();
-        let state = self.switch_state.clone();
         let epoch = self.epoch;
         let buds_string = format!(
             "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -2104,8 +2463,6 @@ impl TransportSessions {
                 buds_device,
                 ble::coc_session::advertisement_id(buds_address),
                 tx,
-                playback,
-                state,
             )
             .await;
         }))
@@ -2165,11 +2522,195 @@ async fn restart_transport_with_backoff(transport: &mut TransportSessions) -> bo
     }
 }
 
+/// Executes coordinator effects in order and reports results back.
+///
+/// [FR-031] Effects are transport rendering and reporting work; the coordinator
+/// decides every subsequent transfer step from the reported results.
+async fn run_effects(
+    effects: Vec<CoordinatorEffect>,
+    ctx: &EffectContext,
+    coordinator: &mut HandoffCoordinator,
+) {
+    let mut queue: VecDeque<CoordinatorEffect> = effects.into();
+    while let Some(effect) = queue.pop_front() {
+        match effect {
+            CoordinatorEffect::AdvertiseAudio(state) => {
+                // Track playback even while advertising is torn down.
+                ctx.local_playback
+                    .store(matches!(state, AudioState::Streaming), Ordering::Relaxed);
+                if let Some(tx) = &ctx.advertiser
+                    && tx.send(ble::AdvUpdate::Audio(state)).await.is_err()
+                {
+                    debug!(?state, "BLE advertiser stopped; audio state not rendered");
+                }
+            }
+            CoordinatorEffect::AdvertiseBuds(record) => {
+                if let Some(tx) = &ctx.advertiser
+                    && tx.send(ble::AdvUpdate::Buds(record)).await.is_err()
+                {
+                    debug!("BLE advertiser stopped; Buds ownership record not rendered");
+                }
+            }
+            CoordinatorEffect::StateAction(action) => {
+                let yield_to_phone = action == HandoffAction::YieldToPhone;
+                handle_action(
+                    action,
+                    &ctx.dry_run,
+                    &ctx.spp_tx,
+                    ctx.adapter.as_ref(),
+                    ctx.buds_address,
+                )
+                .await;
+                if yield_to_phone && !ctx.dry_run {
+                    let _ = refresh_profile_ownership(
+                        ctx.adapter.as_ref(),
+                        ctx.buds_address,
+                        coordinator,
+                        "yield-to-phone",
+                    )
+                    .await;
+                    coordinator.observe_route_readiness(false, "yield-to-phone");
+                }
+            }
+            CoordinatorEffect::SendSwitchRequest {
+                exchange_id,
+                adv_id,
+                address,
+                reason,
+            } => {
+                let delivered = dispatch_switch_request(
+                    ctx.adapter.as_ref(),
+                    ctx.command_channels.clone(),
+                    adv_id,
+                    address,
+                    reason,
+                )
+                .await;
+                coordinator.report_switch_request_delivery(exchange_id, delivered);
+            }
+            CoordinatorEffect::PullA2dp => {
+                let success = match (ctx.buds_address, ctx.adapter.as_ref()) {
+                    (Some(address), Some(adapter)) => pull_a2dp(adapter, address).await,
+                    (None, _) => {
+                        warn!("No Buds address is configured; the A2DP pull cannot run");
+                        false
+                    }
+                    (_, None) => {
+                        warn!("No Bluetooth adapter is available; the A2DP pull cannot run");
+                        false
+                    }
+                };
+                let route_ready = route_ready_after_pull(ctx, coordinator, success).await;
+                coordinator.report_a2dp_pull_result_with_route(success, route_ready);
+            }
+            CoordinatorEffect::BeginRelease { release_id, .. } => {
+                let paused = pause_media_verified().await;
+                for next in coordinator.report_release_pause(release_id, paused) {
+                    queue.push_back(next);
+                }
+                let torn_down = match (ctx.buds_address, ctx.adapter.as_ref()) {
+                    (Some(address), Some(adapter)) => {
+                        teardown_buds_profiles(adapter, address).await
+                    }
+                    (None, _) => {
+                        warn!(
+                            "No Buds address is configured; cannot release the local audio links"
+                        );
+                        false
+                    }
+                    (_, None) => {
+                        warn!("No Bluetooth adapter is available; cannot release the Buds links");
+                        false
+                    }
+                };
+                refresh_after_teardown(ctx, coordinator, torn_down).await;
+                coordinator.observe_route_readiness(
+                    false,
+                    if torn_down {
+                        "profiles-torn-down"
+                    } else {
+                        "profiles-teardown-incomplete"
+                    },
+                );
+                for next in coordinator.report_release_teardown(release_id, torn_down) {
+                    queue.push_back(next);
+                }
+            }
+            CoordinatorEffect::SendSwitchResponse {
+                result,
+                adv_id,
+                address,
+            } => {
+                let response = ble::coc_session::CommandRequest::SwitchResponse {
+                    result,
+                    adv_id,
+                    address,
+                };
+                let sender = ctx
+                    .response_peer
+                    .as_ref()
+                    .and_then(|peer| lock_or_recover(&ctx.command_channels).get(peer).cloned());
+                match sender {
+                    Some(sender) => {
+                        if sender.send(response).await.is_err() {
+                            warn!("Command channel closed while acknowledging the handoff");
+                        }
+                    }
+                    None => warn!("No phone command channel is open to acknowledge the handoff"),
+                }
+            }
+            CoordinatorEffect::PauseLocalPlayback => {
+                if ctx.local_playback.swap(false, Ordering::Relaxed) {
+                    info!("Buds left Linux; pausing local media to reset the playback edge");
+                    if let Err(error) = media::MprisController::pause_all().await {
+                        warn!("Could not pause MPRIS players after the Buds left: {error}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn route_ready_after_pull(
+    ctx: &EffectContext,
+    coordinator: &mut HandoffCoordinator,
+    success: bool,
+) -> bool {
+    if success {
+        refresh_profile_ownership(
+            ctx.adapter.as_ref(),
+            ctx.buds_address,
+            coordinator,
+            "a2dp-pull",
+        )
+        .await
+        .linux_holds_audio_profile()
+    } else {
+        false
+    }
+}
+
+async fn refresh_after_teardown(
+    ctx: &EffectContext,
+    coordinator: &mut HandoffCoordinator,
+    torn_down: bool,
+) {
+    if torn_down {
+        let _ = refresh_profile_ownership(
+            ctx.adapter.as_ref(),
+            ctx.buds_address,
+            coordinator,
+            "profiles-torn-down",
+        )
+        .await;
+    }
+}
+
 async fn handle_action(
     action: HandoffAction,
     dry_run: &bool,
     spp: &mpsc::Sender<rfcomm::SppCommand>,
-    adapter: &Arc<Adapter>,
+    adapter: Option<&Arc<Adapter>>,
     buds_address: Option<[u8; 6]>,
 ) {
     if *dry_run {
@@ -2186,15 +2727,20 @@ async fn handle_action(
             if !paused {
                 warn!("Local playback did not pause cleanly; releasing the Buds anyway");
             }
-            match buds_address {
-                Some(address) => {
+            match (adapter, buds_address) {
+                (Some(adapter), Some(address)) => {
                     if teardown_buds_profiles(adapter, address).await {
                         debug!("Buds A2DP and HFP links released");
                     } else {
                         warn!("Buds profile teardown was incomplete");
                     }
                 }
-                None => warn!("No Buds address is configured; cannot release the local audio links"),
+                (None, _) => {
+                    warn!("No Bluetooth adapter is available; cannot release the Buds links")
+                }
+                (_, None) => {
+                    warn!("No Buds address is configured; cannot release the local audio links")
+                }
             }
             // [FR-013] The yield path delivers SET_SEAMLESS_CONNECTION over SPP.
             send_seamless(spp, true).await;
@@ -2281,7 +2827,7 @@ mod tests {
     fn dwell_suppresses_requests_inside_the_window() {
         let now = Instant::now();
         let dwell = Duration::from_secs(10);
-        let state = SwitchState {
+        let state = handoff::SwitchState {
             last_request: Some(now - Duration::from_secs(5)),
             call: handoff::CallGuard::default(),
         };
@@ -2293,7 +2839,7 @@ mod tests {
     fn dwell_allows_requests_at_or_past_the_window() {
         let now = Instant::now();
         let dwell = Duration::from_secs(10);
-        let state = SwitchState {
+        let state = handoff::SwitchState {
             last_request: Some(now - dwell),
             call: handoff::CallGuard::default(),
         };
@@ -2305,7 +2851,7 @@ mod tests {
     fn an_hfp_call_blocks_media_requests_but_not_call_requests() {
         let now = Instant::now();
         let dwell = Duration::from_secs(10);
-        let mut state = SwitchState {
+        let mut state = handoff::SwitchState {
             last_request: Some(now - dwell),
             call: handoff::CallGuard::default(),
         };
@@ -2317,16 +2863,829 @@ mod tests {
     #[test]
     fn a_media_response_does_not_clear_a_call_guard() {
         let now = Instant::now();
-        let mut state = SwitchState {
+        let mut state = handoff::SwitchState {
             last_request: Some(now - Duration::from_secs(10)),
             call: handoff::CallGuard::default(),
         };
         state.call.call_started();
-        state.call.expect_call_response(0x1234, [1, 2, 3, 4, 5, 6], now);
+        state
+            .call
+            .expect_call_response(0x1234, [1, 2, 3, 4, 5, 6], now);
         assert_eq!(
             state.call.on_response(0x5678, [1, 2, 3, 4, 5, 6], now),
             handoff::SwitchReason::Media
         );
         assert!(!state.may_request(now, Duration::from_secs(10), handoff::SwitchReason::Media));
+    }
+
+    fn test_coordinator() -> HandoffCoordinator {
+        HandoffCoordinator::new(
+            HandoffConfig {
+                phone_address: "AA:BB:CC:DD:EE:01".to_string(),
+                buds_address: "11:22:33:44:55:66".to_string(),
+                auto_switch_enabled: true,
+                priority: DevicePriority::FirstComeFirstServed,
+            },
+            Duration::from_secs(10),
+        )
+    }
+
+    fn test_adv_event(
+        address: &str,
+        device_type: protocol::DeviceType,
+        audio_state: AudioState,
+        context: Option<protocol::DeviceContext>,
+    ) -> ble::BleAdvEvent {
+        ble::BleAdvEvent {
+            address: address.to_string(),
+            address_type: bluer::AddressType::LePublic,
+            rssi: -60,
+            header: protocol::BleHeader {
+                version: protocol::BleHeader::EXPECTED_VERSION,
+                subtype: protocol::BleHeader::EXPECTED_SUBTYPE,
+                flags: protocol::BleHeader::FLAG_EXTENDED_ADV,
+            },
+            device_type,
+            context,
+            audio_state,
+            coc_psm: None,
+            raw_data: Vec::new(),
+        }
+    }
+
+    fn test_effect_context() -> (
+        EffectContext,
+        mpsc::Receiver<ble::AdvUpdate>,
+        mpsc::Receiver<rfcomm::SppCommand>,
+    ) {
+        let (spp_tx, spp_rx) = mpsc::channel(4);
+        let (adv_tx, adv_rx) = mpsc::channel(8);
+        (
+            EffectContext {
+                adapter: None,
+                buds_address: None,
+                spp_tx,
+                command_channels: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                advertiser: Some(adv_tx),
+                local_playback: Arc::new(AtomicBool::new(false)),
+                dry_run: true,
+                response_peer: None,
+            },
+            adv_rx,
+            spp_rx,
+        )
+    }
+
+    #[test]
+    fn formatting_media_and_iw_helpers_match_expected_values() {
+        assert_eq!(
+            format_address([0x00, 0x01, 0xAB, 0xCD, 0x9D, 0xFF]),
+            "00:01:AB:CD:9D:FF"
+        );
+        let started = media::MediaEvent::AudioStarted {
+            stream_name: "game".to_string(),
+        };
+        let stopped = media::MediaEvent::AudioStopped {
+            stream_name: "game".to_string(),
+        };
+        let playing = media::MediaEvent::PlayerStateChanged {
+            player_name: "player".to_string(),
+            playing: true,
+        };
+        assert!(is_playback_start(&started));
+        assert!(!is_playback_start(&stopped));
+        assert!(!is_playback_start(&playing));
+        assert_eq!(media_observation(&started), MediaObservation::AudioStarted);
+        assert_eq!(media_observation(&stopped), MediaObservation::AudioStopped);
+        assert_eq!(
+            media_observation(&playing),
+            MediaObservation::PlayerPlaying(true)
+        );
+        let iw_output = "phy#0\nInterface wlan0\n\tConnected to AA:BB:CC:DD:EE:FF (on wlan0)\n";
+        assert_eq!(
+            parse_iw_connected_bssid(iw_output),
+            Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+        );
+        assert_eq!(parse_iw_connected_bssid("Interface wlan0\n"), None);
+    }
+
+    #[test]
+    fn peer_network_observation_compares_transmitted_and_bssid_aps() {
+        let context = protocol::DeviceContext {
+            coc: 0x0080,
+            device_state: 0,
+            notification_state: 0x04,
+            features: 0,
+            audio_playback: Some(0x5A),
+        };
+        let event = test_adv_event(
+            "AA:BB:CC:DD:EE:01",
+            protocol::DeviceType::Phone,
+            AudioState::Disconnected,
+            Some(context),
+        );
+        let observation = peer_network_observation(&event, None).expect("peer metadata");
+        assert_eq!(observation.network_status, 0x04);
+        assert!(observation.wifi_associated);
+        assert_eq!(observation.access_point, Some(0x5A));
+        assert_eq!(observation.same_access_point, None);
+
+        let matching = [0x5A, 0, 0, 0, 0, 0];
+        assert_eq!(
+            peer_network_observation(&event, Some(matching))
+                .and_then(|observation| observation.same_access_point),
+            Some(true)
+        );
+        let differing = [0, 0, 0, 0, 0, 1];
+        assert_eq!(
+            peer_network_observation(&event, Some(differing))
+                .and_then(|observation| observation.same_access_point),
+            Some(false)
+        );
+        let earbud = test_adv_event(
+            "11:22:33:44:55:66",
+            protocol::DeviceType::Buds,
+            AudioState::Idle,
+            None,
+        );
+        assert!(peer_network_observation(&earbud, None).is_none());
+    }
+
+    #[test]
+    fn hfp_call_state_transition_emits_only_on_changes() {
+        let mut previous = None;
+        assert_eq!(next_hfp_call_observation(&mut previous, false), None);
+        assert_eq!(previous, Some(false));
+        assert_eq!(next_hfp_call_observation(&mut previous, false), None);
+        assert_eq!(
+            next_hfp_call_observation(&mut previous, true),
+            Some(CallStateObservation::Active)
+        );
+        assert_eq!(next_hfp_call_observation(&mut previous, true), None);
+        assert_eq!(
+            next_hfp_call_observation(&mut previous, false),
+            Some(CallStateObservation::Inactive)
+        );
+        let mut first_active = None;
+        assert_eq!(
+            next_hfp_call_observation(&mut first_active, true),
+            Some(CallStateObservation::Active)
+        );
+    }
+
+    #[test]
+    fn coordinator_wiring_helpers_handle_reports_and_observations() {
+        let now = Instant::now();
+        let mut coordinator = test_coordinator();
+        let closed = ChannelReport::Closed {
+            address: "AA:BB:CC:DD:EE:01".to_string(),
+        };
+        assert!(apply_channel_report(&mut coordinator, &closed, false, now).is_empty());
+        let connected = ChannelReport::Connected {
+            address: "AA:BB:CC:DD:EE:01".to_string(),
+        };
+        assert!(apply_channel_report(&mut coordinator, &connected, false, now).is_empty());
+        let effects = apply_channel_report(&mut coordinator, &connected, true, now);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, CoordinatorEffect::SendSwitchRequest { .. }))
+        );
+        assert!(coordinator.pending_exchange().is_some());
+        let _ = apply_channel_report(&mut coordinator, &closed, false, now);
+        assert!(coordinator.pending_exchange().is_none());
+
+        let request = ble::coc_session::IncomingCommand::BudsSwitchRequest {
+            adv_id: 0x1234,
+            address: [1, 2, 3, 4, 5, 6],
+            reason: ble::coc_session::REASON_MEDIA,
+        };
+        let effects = apply_incoming_command(&mut coordinator, "peer", request, now);
+        assert!(matches!(
+            effects.as_slice(),
+            [CoordinatorEffect::BeginRelease { .. }]
+        ));
+        let response = ble::coc_session::IncomingCommand::BudsSwitchResponse {
+            result: 1,
+            adv_id: 0x1234,
+            address: [1, 2, 3, 4, 5, 6],
+        };
+        assert!(apply_incoming_command(&mut coordinator, "peer", response, now).is_empty());
+
+        let observation = BudsObservation {
+            connected: false,
+            record: None,
+            profile: ProfileOwnershipObservation::linux_a2dp(),
+            reason: "test",
+        };
+        let effects = apply_buds_observation(&mut coordinator, observation, now);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, CoordinatorEffect::PauseLocalPlayback))
+        );
+        assert_eq!(
+            coordinator.last_ownership_record(),
+            Some("profile-ownership owner=linux reason=test")
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_and_cleanup_helpers_report_results() {
+        let channels: CommandChannels = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        assert!(
+            !dispatch_switch_request(
+                None,
+                channels.clone(),
+                1,
+                [1, 2, 3, 4, 5, 6],
+                ble::coc_session::REASON_MEDIA,
+            )
+            .await
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        lock_or_recover(&channels).insert("peer".to_string(), tx);
+        assert!(
+            !dispatch_switch_request(
+                None,
+                channels,
+                2,
+                [1, 2, 3, 4, 5, 6],
+                ble::coc_session::REASON_CALL,
+            )
+            .await
+        );
+
+        let (spp_tx, _spp_rx) = mpsc::channel(1);
+        handle_action(
+            HandoffAction::YieldToPhone,
+            &true,
+            &spp_tx,
+            None,
+            Some([1, 2, 3, 4, 5, 6]),
+        )
+        .await;
+
+        let map_channels: CommandChannels = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (sender, _receiver) = mpsc::channel(1);
+        lock_or_recover(&map_channels).insert("peer".to_string(), sender);
+        let tasks: ChannelTasks = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        lock_or_recover(&tasks).insert("peer".to_string(), tokio::spawn(async {}));
+        let (reports_tx, mut reports_rx) = mpsc::unbounded_channel();
+        drop(ChannelEntryGuard {
+            address: "peer".to_string(),
+            channels: map_channels.clone(),
+            tasks: tasks.clone(),
+            reports: reports_tx,
+        });
+        assert!(lock_or_recover(&map_channels).is_empty());
+        assert!(lock_or_recover(&tasks).is_empty());
+        assert!(matches!(
+            reports_rx.try_recv(),
+            Ok(ChannelReport::Closed { .. })
+        ));
+
+        let inflight: Arc<std::sync::Mutex<HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+        lock_or_recover(&inflight).insert("peer".to_string());
+        drop(InflightGuard {
+            address: "peer".to_string(),
+            inflight,
+        });
+    }
+
+    #[tokio::test]
+    async fn run_effects_renders_and_reports_without_hardware() {
+        let now = Instant::now();
+        let mut coordinator = test_coordinator();
+        let release = coordinator.on_phone_switch_request(
+            0x1234,
+            [1, 2, 3, 4, 5, 6],
+            ble::coc_session::REASON_MEDIA,
+            now,
+        );
+        let release_id = match release.as_slice() {
+            [CoordinatorEffect::BeginRelease { release_id, .. }] => *release_id,
+            other => panic!("expected BeginRelease, got {other:?}"),
+        };
+
+        let (mut ctx, mut adv_rx, _spp_rx) = test_effect_context();
+        let (response_tx, mut response_rx) = mpsc::channel(4);
+        lock_or_recover(&ctx.command_channels).insert("peer".to_string(), response_tx);
+        ctx.response_peer = Some("peer".to_string());
+
+        let effects = vec![
+            CoordinatorEffect::PauseLocalPlayback,
+            CoordinatorEffect::AdvertiseAudio(AudioState::Streaming),
+            CoordinatorEffect::AdvertiseBuds(Some(ble::BudsAdRecord {
+                adv_id: 0x1234,
+                flags: ble::BUDS_AD_FLAGS_CONNECTED,
+            })),
+            CoordinatorEffect::StateAction(HandoffAction::ClaimBuds),
+            CoordinatorEffect::SendSwitchRequest {
+                exchange_id: 1,
+                adv_id: 2,
+                address: [1, 2, 3, 4, 5, 6],
+                reason: ble::coc_session::REASON_MEDIA,
+            },
+            CoordinatorEffect::PullA2dp,
+            CoordinatorEffect::BeginRelease {
+                release_id,
+                adv_id: 0x1234,
+                address: [1, 2, 3, 4, 5, 6],
+            },
+            CoordinatorEffect::SendSwitchResponse {
+                result: 1,
+                adv_id: 0x1234,
+                address: [1, 2, 3, 4, 5, 6],
+            },
+        ];
+        run_effects(effects, &ctx, &mut coordinator).await;
+
+        assert!(ctx.local_playback.load(Ordering::Relaxed));
+        assert_eq!(
+            adv_rx.try_recv(),
+            Ok(ble::AdvUpdate::Audio(AudioState::Streaming))
+        );
+        assert!(matches!(
+            adv_rx.try_recv(),
+            Ok(ble::AdvUpdate::Buds(Some(_)))
+        ));
+        assert!(matches!(
+            response_rx.try_recv(),
+            Ok(ble::coc_session::CommandRequest::SwitchResponse { .. })
+        ));
+
+        let (no_adv_ctx, _adv_rx, _spp_rx) = test_effect_context();
+        let mut no_adv_ctx = no_adv_ctx;
+        no_adv_ctx.advertiser = None;
+        run_effects(
+            vec![
+                CoordinatorEffect::AdvertiseAudio(AudioState::Idle),
+                CoordinatorEffect::AdvertiseBuds(None),
+            ],
+            &no_adv_ctx,
+            &mut coordinator,
+        )
+        .await;
+    }
+
+    fn test_wiring(local_playback: bool) -> (EventWiring, mpsc::Receiver<rfcomm::SppCommand>) {
+        let (spp_tx, spp_rx) = mpsc::channel(4);
+        let wiring = EventWiring {
+            adapter: None,
+            buds_address: Some([1, 2, 3, 4, 5, 6]),
+            spp_tx,
+            command_channels: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            local_playback: Arc::new(AtomicBool::new(local_playback)),
+            dry_run: true,
+        };
+        (wiring, spp_rx)
+    }
+
+    fn test_l2cap_channel(state: ble::l2cap::L2capChannelState) -> ble::l2cap::L2capChannel {
+        use std::os::fd::IntoRawFd;
+        let (first, _second) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        first.set_nonblocking(true).expect("nonblocking stream");
+        let raw_fd = first.into_raw_fd();
+        // SAFETY: raw_fd is a live, non-blocking socket descriptor and ownership
+        // transfers to Stream, which closes it on drop.
+        let stream = unsafe { bluer::l2cap::Stream::from_raw_fd(raw_fd) }.expect("wrap raw fd");
+        ble::l2cap::L2capChannel {
+            stream,
+            psm: 0x80,
+            address: "11:22:33:44:55:66".parse().expect("valid address"),
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_handlers_route_observations_through_coordinator() {
+        let now = Instant::now();
+        let mut coordinator = test_coordinator();
+        let (wiring, _spp_rx) = test_wiring(false);
+        let (adv_tx, mut adv_rx) = mpsc::channel(16);
+
+        let peer_context = protocol::DeviceContext {
+            coc: 0x0080,
+            device_state: 0,
+            notification_state: 0x04,
+            features: 0,
+            audio_playback: Some(0x5A),
+        };
+        let peer_event = test_adv_event(
+            "AA:BB:CC:DD:EE:01",
+            protocol::DeviceType::Phone,
+            AudioState::Disconnected,
+            Some(peer_context),
+        );
+        handle_ble_event(&mut coordinator, &peer_event, &wiring, Some(adv_tx.clone())).await;
+
+        let rfcomm = rfcomm::RfcommEvent::Received {
+            address: "AA:BB:CC:DD:EE:01".to_string(),
+            data: vec![1, 10, 3, 0],
+        };
+        handle_rfcomm_event(&mut coordinator, &rfcomm, &wiring, Some(adv_tx.clone())).await;
+
+        let incoming = ble::coc_session::IncomingCommand::BudsSwitchResponse {
+            result: 0,
+            adv_id: 1,
+            address: [1, 2, 3, 4, 5, 6],
+        };
+        handle_incoming_phone_command(
+            &mut coordinator,
+            "peer",
+            incoming,
+            &wiring,
+            Some(adv_tx.clone()),
+            now,
+        )
+        .await;
+        let request = ble::coc_session::IncomingCommand::BudsSwitchRequest {
+            adv_id: 1,
+            address: [1, 2, 3, 4, 5, 6],
+            reason: ble::coc_session::REASON_MEDIA,
+        };
+        handle_incoming_phone_command(
+            &mut coordinator,
+            "peer",
+            request,
+            &wiring,
+            Some(adv_tx.clone()),
+            now,
+        )
+        .await;
+
+        let mut previous = None;
+        apply_hfp_call_transition(&mut coordinator, &mut previous, false);
+        apply_hfp_call_transition(&mut coordinator, &mut previous, true);
+        apply_hfp_call_transition(&mut coordinator, &mut previous, true);
+        apply_hfp_call_transition(&mut coordinator, &mut previous, false);
+
+        for event in [
+            media::MediaEvent::AudioStarted {
+                stream_name: "game".to_string(),
+            },
+            media::MediaEvent::PlayerStateChanged {
+                player_name: "player".to_string(),
+                playing: true,
+            },
+            media::MediaEvent::AudioStopped {
+                stream_name: "game".to_string(),
+            },
+        ] {
+            handle_media_event(&mut coordinator, &event, &wiring, Some(adv_tx.clone()), now).await;
+        }
+        assert!(adv_rx.try_recv().is_ok());
+
+        let observation = BudsObservation {
+            connected: false,
+            record: None,
+            profile: ProfileOwnershipObservation::none(),
+            reason: "test",
+        };
+        handle_buds_observation(
+            &mut coordinator,
+            observation,
+            &wiring,
+            Some(adv_tx.clone()),
+            now,
+        )
+        .await;
+
+        let (playing_wiring, _spp_rx2) = test_wiring(true);
+        let report = ChannelReport::Connected {
+            address: "AA:BB:CC:DD:EE:01".to_string(),
+        };
+        handle_channel_report(
+            &mut coordinator,
+            &report,
+            &playing_wiring,
+            Some(adv_tx),
+            now,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn effect_helpers_cover_failure_and_manual_paths() {
+        let mut coordinator = test_coordinator();
+        let now = Instant::now();
+        let (mut ctx, _adv_rx, _spp_rx) = test_effect_context();
+        ctx.dry_run = false;
+        ctx.buds_address = Some([1, 2, 3, 4, 5, 6]);
+        ctx.local_playback.store(true, Ordering::Relaxed);
+
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_rx);
+        ctx.advertiser = Some(closed_tx);
+        let (spp_tx, spp_rx) = mpsc::channel(1);
+        drop(spp_rx);
+        ctx.spp_tx = spp_tx;
+        lock_or_recover(&ctx.command_channels).insert("peer".to_string(), {
+            let (tx, rx) = mpsc::channel(1);
+            drop(rx);
+            tx
+        });
+        ctx.response_peer = Some("peer".to_string());
+
+        let release = coordinator.on_phone_switch_request(
+            0x1234,
+            [1, 2, 3, 4, 5, 6],
+            ble::coc_session::REASON_MEDIA,
+            now,
+        );
+        let release_id = match release.as_slice() {
+            [CoordinatorEffect::BeginRelease { release_id, .. }] => *release_id,
+            other => panic!("expected BeginRelease, got {other:?}"),
+        };
+        run_effects(
+            vec![
+                CoordinatorEffect::AdvertiseAudio(AudioState::Idle),
+                CoordinatorEffect::AdvertiseBuds(None),
+                CoordinatorEffect::StateAction(HandoffAction::YieldToPhone),
+                CoordinatorEffect::PullA2dp,
+                CoordinatorEffect::BeginRelease {
+                    release_id,
+                    adv_id: 0x1234,
+                    address: [1, 2, 3, 4, 5, 6],
+                },
+                CoordinatorEffect::SendSwitchResponse {
+                    result: 1,
+                    adv_id: 0x1234,
+                    address: [1, 2, 3, 4, 5, 6],
+                },
+                CoordinatorEffect::PauseLocalPlayback,
+            ],
+            &ctx,
+            &mut coordinator,
+        )
+        .await;
+
+        ctx.response_peer = None;
+        ctx.local_playback.store(false, Ordering::Relaxed);
+        run_effects(
+            vec![CoordinatorEffect::SendSwitchResponse {
+                result: 0,
+                adv_id: 1,
+                address: [1, 2, 3, 4, 5, 6],
+            }],
+            &ctx,
+            &mut coordinator,
+        )
+        .await;
+
+        let _ = route_ready_after_pull(&ctx, &mut coordinator, true).await;
+        let _ = route_ready_after_pull(&ctx, &mut coordinator, false).await;
+        refresh_after_teardown(&ctx, &mut coordinator, true).await;
+        refresh_after_teardown(&ctx, &mut coordinator, false).await;
+
+        let mut state_senders = Vec::new();
+        let (live_tx, mut live_rx) = mpsc::channel(4);
+        let (dead_tx, dead_rx) = mpsc::channel(1);
+        drop(dead_rx);
+        state_senders.push(dead_tx);
+        state_senders.push(live_tx);
+        let request = ble::coc_session::CommandRequest::BudsSwitch {
+            adv_id: 1,
+            address: [1, 2, 3, 4, 5, 6],
+            reason: ble::coc_session::REASON_CALL,
+        };
+        assert!(
+            send_switch_request_to_senders(
+                &state_senders,
+                request.clone(),
+                "11:22:33:44:55:66",
+                ble::coc_session::REASON_CALL,
+            )
+            .await
+        );
+        assert_eq!(live_rx.recv().await, Some(request.clone()));
+        let (live_tx2, mut live_rx2) = mpsc::channel(2);
+        assert!(
+            send_switch_request_to_senders(
+                &[live_tx2],
+                request.clone(),
+                "11:22:33:44:55:66",
+                ble::coc_session::REASON_MEDIA,
+            )
+            .await
+        );
+        assert_eq!(live_rx2.recv().await, Some(request));
+    }
+
+    #[tokio::test]
+    async fn readiness_and_adapter_helpers_report_safely() {
+        let ready_channel = test_l2cap_channel(ble::l2cap::L2capChannelState::from_observations(
+            true,
+            Some(bluer::l2cap::SecurityLevel::High),
+        ));
+        assert!(channel_ready_for_handshake(
+            &ready_channel,
+            "AA:BB:CC:DD:EE:01",
+            0x80
+        ));
+        let unsecured =
+            test_l2cap_channel(ble::l2cap::L2capChannelState::from_observations(true, None));
+        assert!(!channel_ready_for_handshake(
+            &unsecured,
+            "AA:BB:CC:DD:EE:01",
+            0x80
+        ));
+        let disconnected = test_l2cap_channel(ble::l2cap::L2capChannelState::from_observations(
+            false, None,
+        ));
+        assert!(!channel_ready_for_handshake(
+            &disconnected,
+            "AA:BB:CC:DD:EE:01",
+            0x80
+        ));
+
+        let (reports_tx, mut reports_rx) = mpsc::unbounded_channel();
+        notify_channel_connected(&reports_tx, "peer".to_string());
+        assert!(matches!(
+            reports_rx.try_recv(),
+            Ok(ChannelReport::Connected { .. })
+        ));
+        drop(reports_rx);
+        notify_channel_connected(&reports_tx, "peer".to_string());
+
+        let addr: bluer::Address = "11:22:33:44:55:66".parse().expect("address");
+        let state = BluezAudioProfileState {
+            linux_a2dp: true,
+            linux_hfp: false,
+            hfp_call_active: true,
+        };
+        let ownership = profile_ownership_from_read(addr, Ok(state));
+        assert!(ownership.linux_a2dp);
+        let failed = profile_ownership_from_read(addr, Err("unavailable".to_string()));
+        assert!(!failed.linux_holds_audio_profile());
+
+        let mut coordinator = test_coordinator();
+        let (tx, _rx) = mpsc::channel(2);
+        assert!(report_buds_observation(None, addr, 1, false, &tx).await);
+        assert!(report_buds_observation(None, addr, 1, true, &tx).await);
+        assert!(!read_buds_hfp_call_active(None, [1, 2, 3, 4, 5, 6]).await);
+        let observed =
+            refresh_profile_ownership(None, Some([1, 2, 3, 4, 5, 6]), &mut coordinator, "none")
+                .await;
+        assert!(!observed.linux_holds_audio_profile());
+        let observed = read_buds_profile_ownership(None, addr).await;
+        assert!(!observed.linux_holds_audio_profile());
+        let _ = read_adapter_address("hci0").await;
+        let _ = read_adapter_address("nonexistent-adapter").await;
+        let _ = handshake_credentials();
+        let _ = read_local_wifi_bssid().await;
+    }
+
+    #[tokio::test]
+    async fn adapter_backed_readiness_helpers_are_exercised_when_available() {
+        let Ok(session) = bluer::Session::new().await else {
+            return;
+        };
+        let Ok(adapter) = session.adapter("hci0") else {
+            return;
+        };
+        let adapter = Arc::new(adapter);
+        let fake_addr: bluer::Address = "00:11:22:33:44:55".parse().expect("address");
+        let _ = read_bluez_audio_profiles("00:11:22:33:44:55").await;
+        let _ = read_buds_profile_ownership(Some(&adapter), fake_addr).await;
+        let _ = read_buds_hfp_call_active(Some(&adapter), [0, 0x11, 0x22, 0x33, 0x44, 0x55]).await;
+        let mut coordinator = test_coordinator();
+        let _ = refresh_profile_ownership(
+            Some(&adapter),
+            Some([0, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            &mut coordinator,
+            "adapter-test",
+        )
+        .await;
+        let (tx, _rx) = mpsc::channel(2);
+        let _ = report_buds_observation(Some(&adapter), fake_addr, 1, false, &tx).await;
+        let _ = report_buds_observation(Some(&adapter), fake_addr, 1, true, &tx).await;
+
+        let event = test_adv_event(
+            "00:11:22:33:44:55",
+            protocol::DeviceType::Phone,
+            AudioState::Disconnected,
+            None,
+        );
+        let channels: CommandChannels = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (sender, _receiver) = mpsc::channel(1);
+        lock_or_recover(&channels).insert(event.address.clone(), sender);
+        let (incoming, _incoming_rx) = mpsc::channel(1);
+        let (reports, _reports_rx) = mpsc::unbounded_channel();
+        let dial = DialContext {
+            channels: channels.clone(),
+            channel_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            incoming,
+            reports,
+            timeouts: ble::coc_session::ChannelTimeouts::default(),
+            peer_limit: 8,
+            backoff_start: Duration::from_millis(1),
+            backoff_cap: Duration::from_secs(1),
+            handshake_failures: Arc::new(AtomicU32::new(0)),
+        };
+        maybe_connect_coc(adapter.clone(), &event, 0x80, &dial).await;
+        lock_or_recover(&channels).clear();
+        let (inflight_tx, _inflight_rx) = mpsc::channel(1);
+        lock_or_recover(&channels).insert(event.address.clone(), inflight_tx);
+        lock_or_recover(&dial.inflight).insert(event.address.clone());
+        maybe_connect_coc(adapter.clone(), &event, 0x80, &dial).await;
+        lock_or_recover(&channels).clear();
+        lock_or_recover(&dial.inflight).clear();
+        lock_or_recover(&dial.attempts).insert(
+            event.address.clone(),
+            DialAttempt {
+                failures: 1,
+                next_allowed: Some(Instant::now() + Duration::from_secs(60)),
+            },
+        );
+        maybe_connect_coc(adapter, &event, 0x80, &dial).await;
+    }
+
+    #[tokio::test]
+    async fn actions_and_seamless_delivery_emit_without_hardware() {
+        let (spp_tx, mut spp_rx) = mpsc::channel(8);
+        handle_action(
+            HandoffAction::ClaimBuds,
+            &false,
+            &spp_tx,
+            None,
+            Some([1, 2, 3, 4, 5, 6]),
+        )
+        .await;
+        handle_action(
+            HandoffAction::PhoneReady,
+            &false,
+            &spp_tx,
+            None,
+            Some([1, 2, 3, 4, 5, 6]),
+        )
+        .await;
+        handle_action(
+            HandoffAction::SetSeamless(true),
+            &false,
+            &spp_tx,
+            None,
+            None,
+        )
+        .await;
+        handle_action(
+            HandoffAction::SendHandoffCommand(vec![1, 2, 3]),
+            &false,
+            &spp_tx,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            spp_rx.recv().await,
+            Some(rfcomm::SppCommand::SetSeamlessConnection { enable: true })
+        );
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_rx);
+        send_seamless(&closed_tx, false).await;
+    }
+
+    #[tokio::test]
+    async fn environment_and_process_helpers_are_bounded_and_safe() {
+        let now = unix_now();
+        assert!(now > 0);
+        assert!(token_needs_refresh(now + 60, now));
+        assert!(!token_needs_refresh(now + 600, now));
+        assert!(!token_needs_refresh(0, now));
+
+        let keys = ble::scanning_keys(None);
+        let event = test_adv_event(
+            "AA:BB:CC:DD:EE:01",
+            protocol::DeviceType::Phone,
+            AudioState::Disconnected,
+            None,
+        );
+        assert!(!dial_authentic(&event, "AA:BB:CC:DD:EE:01", &keys));
+
+        let text_value: zbus::zvariant::OwnedValue = zbus::zvariant::Value::from("hello")
+            .try_into()
+            .expect("text value");
+        assert_eq!(
+            owned_value_as_string(&text_value),
+            Some("hello".to_string())
+        );
+        let number_value: zbus::zvariant::OwnedValue = zbus::zvariant::Value::from(7u32)
+            .try_into()
+            .expect("number value");
+        assert_eq!(owned_value_as_string(&number_value), None);
+        let object_path = zbus::zvariant::ObjectPath::try_from("/seuil/test")
+            .expect("object path")
+            .to_owned();
+        let path_value: zbus::zvariant::OwnedValue = object_path.into();
+        assert_eq!(
+            owned_value_as_string(&path_value),
+            Some("/seuil/test".to_string())
+        );
+
+        let _ = read_local_wifi_bssid().await;
     }
 }

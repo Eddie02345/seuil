@@ -15,7 +15,7 @@ use bluer::{Adapter, AddressType};
 use tokio::time::timeout;
 
 use crate::auth::Credentials;
-use crate::{auth, ble, config, Cli};
+use crate::{Cli, auth, ble, config};
 
 /// Upper bound on one probe that talks to D-Bus, BlueZ, or a helper tool.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -201,7 +201,10 @@ async fn probe_adapter(cli: &Cli, adapter: Option<&Adapter>) -> CheckLine {
         Ok(Ok(true)) => CheckLine::pass("adapter", format!("{} is powered on", cli.adapter)),
         Ok(Ok(false)) => CheckLine::fail(
             "adapter",
-            format!("{} is powered off; run `bluetoothctl power on`", cli.adapter),
+            format!(
+                "{} is powered off; run `bluetoothctl power on`",
+                cli.adapter
+            ),
         ),
         Ok(Err(error)) => CheckLine::fail(
             "adapter",
@@ -365,40 +368,107 @@ async fn probe_psm(cli: &Cli, adapter: Option<&Adapter>) -> CheckLine {
         }
     };
 
-    let address_type = match adapter.device(address) {
-        Ok(device) => timeout(PROBE_TIMEOUT, device.address_type())
-            .await
-            .ok()
-            .and_then(|result| result.ok())
-            .unwrap_or(AddressType::LePublic),
-        Err(_) => AddressType::LePublic,
-    };
-
-    let connected = timeout(
+    let device = adapter.device(address).ok();
+    let channel_active = crate::ble::daemon_channel_active();
+    probe_observed_psm(
+        psm,
+        channel_active,
         COC_TIMEOUT,
-        ble::l2cap::connect_l2cap_coc(&phone, address_type, psm),
+        PROBE_TIMEOUT,
+        device.as_ref().map(|device| || device.address_type()),
+        |address_type| async move {
+            ble::l2cap::connect_l2cap_coc(&phone, address_type, psm)
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:#}"))
+        },
     )
-    .await;
-    match connected {
-        Ok(Ok(channel)) => {
-            drop(channel);
-            CheckLine::pass(
-                "coc-psm",
-                format!(
-                    "observed PSM {psm:#06x} (default constant {DEFAULT_PSM}); CoC connect succeeded"
-                ),
-            )
-        }
+    .await
+}
+
+/// Finishes the coc-psm check after a PSM has been observed, taking the
+/// address-type lookup and connect operation as seams.
+///
+/// [FR-029] An active daemon channel passes with an active-channel note and
+/// runs neither lookup nor the second connect probe.
+async fn probe_observed_psm<A, AFut, C, CFut>(
+    psm: u16,
+    daemon_channel_active: bool,
+    probe_timeout: Duration,
+    lookup_timeout: Duration,
+    address_lookup: Option<A>,
+    connect: C,
+) -> CheckLine
+where
+    A: FnOnce() -> AFut,
+    AFut: std::future::Future<Output = std::result::Result<AddressType, bluer::Error>>,
+    C: FnOnce(AddressType) -> CFut,
+    CFut: std::future::Future<Output = std::result::Result<(), String>>,
+{
+    probe_coc_result(psm, daemon_channel_active, probe_timeout, || async {
+        let address_type = resolve_address_type(address_lookup, lookup_timeout).await;
+        connect(address_type).await
+    })
+    .await
+}
+
+/// Resolves the configured phone's advertised address type, defaulting to LE
+/// public when BlueZ cannot answer within `lookup_timeout`. [FR-029]
+async fn resolve_address_type<F, Fut>(lookup: Option<F>, lookup_timeout: Duration) -> AddressType
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<AddressType, bluer::Error>>,
+{
+    let Some(lookup) = lookup else {
+        return AddressType::LePublic;
+    };
+    timeout(lookup_timeout, lookup())
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .unwrap_or(AddressType::LePublic)
+}
+
+/// Finishes the coc-psm check after a PSM has been observed.
+///
+/// [FR-029] An active daemon channel passes with an active-channel note and
+/// skips the connect probe. Without an active channel, a successful probe
+/// passes and a failed or timed-out probe is a blocking failure naming it.
+async fn probe_coc_result<F, Fut>(
+    psm: u16,
+    daemon_channel_active: bool,
+    probe_timeout: Duration,
+    connect: F,
+) -> CheckLine
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), String>>,
+{
+    if daemon_channel_active {
+        return CheckLine::pass(
+            "coc-psm",
+            format!(
+                "observed PSM {psm:#06x} (default constant {DEFAULT_PSM}); daemon channel is active"
+            ),
+        );
+    }
+    match timeout(probe_timeout, connect()).await {
+        Ok(Ok(())) => CheckLine::pass(
+            "coc-psm",
+            format!(
+                "observed PSM {psm:#06x} (default constant {DEFAULT_PSM}); CoC connect succeeded"
+            ),
+        ),
         Ok(Err(error)) => CheckLine::fail(
             "coc-psm",
             format!(
-                "observed PSM {psm:#06x} (default constant {DEFAULT_PSM}); CoC connect failed: {error:#}"
+                "observed PSM {psm:#06x} (default constant {DEFAULT_PSM}); CoC connect failed: {error}"
             ),
         ),
         Err(_) => CheckLine::fail(
             "coc-psm",
             format!(
-                "observed PSM {psm:#06x} (default constant {DEFAULT_PSM}); CoC connect timed out after {COC_TIMEOUT:?}"
+                "observed PSM {psm:#06x} (default constant {DEFAULT_PSM}); CoC connect timed out after {probe_timeout:?}"
             ),
         ),
     }
@@ -495,14 +565,13 @@ async fn probe_user_unit() -> CheckLine {
                 }
                 CheckLine::warn(
                     "user-unit",
-                    format!("{SERVICE} is not enabled ({reason}); run `seuil setup` in Desktop Mode"),
+                    format!(
+                        "{SERVICE} is not enabled ({reason}); run `seuil setup` in Desktop Mode"
+                    ),
                 )
             }
         }
-        Ok(Err(error)) => CheckLine::warn(
-            "user-unit",
-            format!("could not run systemctl: {error}"),
-        ),
+        Ok(Err(error)) => CheckLine::warn("user-unit", format!("could not run systemctl: {error}")),
         Err(_) => CheckLine::warn(
             "user-unit",
             "systemctl did not answer within 2 s; is the user manager running?".into(),
@@ -530,7 +599,10 @@ fn probe_steamos() -> CheckLine {
             "SteamOS/Steam Deck detected; install under $HOME and run setup in Desktop Mode".into(),
         )
     } else {
-        CheckLine::info("steamos", "not detected; a generic Linux install applies".into())
+        CheckLine::info(
+            "steamos",
+            "not detected; a generic Linux install applies".into(),
+        )
     }
 }
 
@@ -585,5 +657,133 @@ fn is_executable(metadata: &std::fs::Metadata) -> bool {
     {
         let _ = metadata;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn active_daemon_channel_passes_without_a_second_probe() {
+        let looked_up = Cell::new(false);
+        let probed = Cell::new(false);
+        let line = probe_observed_psm(
+            0x0081,
+            true,
+            COC_TIMEOUT,
+            PROBE_TIMEOUT,
+            Some(|| {
+                looked_up.set(true);
+                std::future::ready(Ok::<AddressType, bluer::Error>(AddressType::LePublic))
+            }),
+            |_| {
+                probed.set(true);
+                async { Ok::<(), String>(()) }
+            },
+        )
+        .await;
+
+        assert!(
+            !looked_up.get(),
+            "the address lookup must be skipped when the channel is active"
+        );
+        assert!(!probed.get(), "the second connect probe must be skipped");
+        assert_eq!(line.status, Status::Pass);
+        assert!(line.blocking);
+        assert!(line.detail.contains("observed PSM 0x0081"));
+        assert!(line.detail.contains("default constant 128"));
+        assert!(line.detail.contains("daemon channel is active"));
+    }
+
+    #[tokio::test]
+    async fn connect_success_passes_without_an_active_channel() {
+        let line = probe_observed_psm(
+            0x0080,
+            false,
+            COC_TIMEOUT,
+            PROBE_TIMEOUT,
+            Some(|| std::future::ready(Ok::<AddressType, bluer::Error>(AddressType::LeRandom))),
+            |address_type| async move {
+                assert!(matches!(address_type, AddressType::LeRandom));
+                Ok::<(), String>(())
+            },
+        )
+        .await;
+
+        assert_eq!(line.status, Status::Pass);
+        assert!(line.blocking);
+        assert!(line.detail.contains("CoC connect succeeded"));
+        assert!(!line.detail.contains("daemon channel is active"));
+    }
+
+    #[tokio::test]
+    async fn connect_failure_without_an_active_channel_is_blocking() {
+        let line = probe_observed_psm(
+            0x0080,
+            false,
+            COC_TIMEOUT,
+            PROBE_TIMEOUT,
+            Some(|| std::future::ready(Ok::<AddressType, bluer::Error>(AddressType::LePublic))),
+            |_| async { Err("connection refused".to_string()) },
+        )
+        .await;
+
+        assert_eq!(line.status, Status::Fail);
+        assert!(line.blocking);
+        assert!(
+            line.detail
+                .contains("CoC connect failed: connection refused")
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_without_an_active_channel_is_blocking() {
+        let timeout = Duration::from_millis(20);
+        let line = probe_observed_psm(
+            0x0080,
+            false,
+            timeout,
+            PROBE_TIMEOUT,
+            Some(|| std::future::ready(Ok::<AddressType, bluer::Error>(AddressType::LePublic))),
+            |_| async { std::future::pending::<std::result::Result<(), String>>().await },
+        )
+        .await;
+
+        assert_eq!(line.status, Status::Fail);
+        assert!(line.blocking);
+        assert!(line.detail.contains("CoC connect timed out after 20ms"));
+    }
+
+    type AddressLookup = fn() -> std::future::Ready<std::result::Result<AddressType, bluer::Error>>;
+
+    #[tokio::test]
+    async fn missing_device_falls_back_to_le_public() {
+        let lookup: Option<AddressLookup> = None;
+        assert!(matches!(
+            resolve_address_type(lookup, Duration::from_millis(20)).await,
+            AddressType::LePublic
+        ));
+    }
+
+    #[tokio::test]
+    async fn address_type_lookup_uses_the_reported_type() {
+        let lookup = Some(|| std::future::ready(Ok(AddressType::LeRandom)));
+        assert!(matches!(
+            resolve_address_type(lookup, Duration::from_millis(20)).await,
+            AddressType::LeRandom
+        ));
+    }
+
+    #[tokio::test]
+    async fn address_type_lookup_timeout_falls_back_to_le_public() {
+        let lookup = Some(|| async {
+            std::future::pending::<std::result::Result<AddressType, bluer::Error>>().await
+        });
+        assert!(matches!(
+            resolve_address_type(lookup, Duration::from_millis(20)).await,
+            AddressType::LePublic
+        ));
     }
 }

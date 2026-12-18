@@ -33,8 +33,13 @@ mod rfcomm;
 #[path = "../src/handoff/mod.rs"]
 mod handoff;
 
+use auth::ble_keys::BleKeyDerivation;
 use ble::coc_session;
-use handoff::{CallGuard, HandoffConfig, HandoffStateMachine, SwitchReason};
+use ble::parse_mcf_manufacturer_data;
+use handoff::{
+    CallGuard, CoordinatorEffect, HandoffAction, HandoffConfig, HandoffCoordinator,
+    HandoffStateMachine, MediaObservation, SwitchReason,
+};
 use protocol::{AudioState, BleHeader, DeviceType};
 use rfcomm::RfcommEvent;
 
@@ -42,13 +47,52 @@ const PHONE: &str = "AA:BB:CC:DD:EE:01";
 const BUDS: &str = "AA:BB:CC:DD:EE:02";
 const OTHER: &str = "11:22:33:44:55:66";
 
-fn state_machine() -> HandoffStateMachine {
-    HandoffStateMachine::new(HandoffConfig {
+fn handoff_config() -> HandoffConfig {
+    HandoffConfig {
         phone_address: PHONE.to_string(),
         buds_address: BUDS.to_string(),
         auto_switch_enabled: true,
         priority: handoff::DevicePriority::FirstComeFirstServed,
-    })
+    }
+}
+
+fn state_machine() -> HandoffStateMachine {
+    HandoffStateMachine::new(handoff_config())
+}
+
+/// Raw peer-context fixture: phone device kind, NS at offset 7, optional AP
+/// byte at offset 9. Peer NS/AP are network metadata, not audio state.
+fn peer_payload(ns: u8, ap: u8) -> [u8; 11] {
+    [
+        0x02,
+        0x18,
+        0x00,
+        0x01,
+        ble::DEVICE_KIND_PHONE,
+        100,
+        0x07,
+        ns,
+        0x00,
+        ap,
+        0x00,
+    ]
+}
+
+fn parsed_peer_event(ns: u8, ap: u8) -> ble::BleAdvEvent {
+    let payload = peer_payload(ns, ap);
+    let parsed = parse_mcf_manufacturer_data(&payload, &BleKeyDerivation::new(Vec::new()))
+        .expect("the peer fixture must parse");
+    ble::BleAdvEvent {
+        address: PHONE.to_string(),
+        address_type: bluer::AddressType::LePublic,
+        rssi: -60,
+        header: parsed.header,
+        device_type: parsed.device_type,
+        context: parsed.context,
+        audio_state: parsed.audio_state,
+        coc_psm: parsed.coc_psm,
+        raw_data: payload.to_vec(),
+    }
 }
 
 fn adv_event(address: &str, audio: AudioState) -> ble::BleAdvEvent {
@@ -153,15 +197,19 @@ fn advertisement_from_an_unknown_address_is_ignored() {
     }
 }
 
-// [FR-011 | FR-NFR 2.11] Boundary: the configured phone's Streaming
-// advertisement while Linux is not the active source yields no yield action;
-// the suppression boundary holds.
+// [FR-035 | UR-012 | BR-008 | spec-open-issues-fixes Requirement "Peer NS/AP
+// network metadata mapping" Scenario "Peer NS/AP not treated as audio state"]
+// Boundary: a phone/peer BLE advertisement carrying Streaming audio state
+// before a Linux session must not mark phone audio active or block local-media
+// acquisition, because peer NS/AP are network metadata only.
 #[test]
-fn phone_streaming_before_a_linux_session_yields_nothing() {
+fn phone_streaming_before_a_linux_session_does_not_block_local_media_claim() {
     let mut sm = state_machine();
     assert!(sm.on_ble_event(&adv_event(PHONE, AudioState::Streaming)).is_none());
-    // Local media while the phone owns the buds: no claim.
-    assert!(sm.on_local_media_start().is_none());
+    assert!(
+        matches!(sm.on_local_media_start(), Some(HandoffAction::ClaimBuds)),
+        "peer BLE audio state must not block local-media acquisition"
+    );
 }
 
 // [FR-013 | FR-NFR 2.13 Scenario "Phone-directed commands ride the CoC"]
@@ -195,4 +243,57 @@ fn legacy_spp_ready_event_maps_to_phone_ready() {
         data: vec![1, 10, 3, 0x00],
     });
     assert!(matches!(action, Some(handoff::HandoffAction::PhoneReady)));
+}
+
+// [FR-035 | UR-012 | BR-008 | spec-open-issues-fixes Requirement "Peer NS/AP
+// network metadata mapping" Scenario "Peer NS/AP not treated as audio state"]
+// GIVEN a peer advertisement whose NS/AP bytes previously mapped to
+// Streaming/Idle, WHEN the coordinator observes it and local media starts,
+// THEN peer metadata does not set phone audio active or block local-media
+// acquisition.
+#[test]
+fn peer_ns_and_ap_do_not_block_local_media_acquisition() {
+    for (ns, ap) in [(0x04u8, 0x48u8), (0x04, 0x08), (0x48, 0x48), (0x08, 0x08)] {
+        let event = parsed_peer_event(ns, ap);
+        assert_eq!(
+            event.audio_state,
+            AudioState::Disconnected,
+            "peer NS 0x{ns:02x} AP 0x{ap:02x} must not produce audio state"
+        );
+
+        let mut coordinator =
+            HandoffCoordinator::new(handoff_config(), std::time::Duration::from_secs(10));
+        let peer_effects = coordinator.observe_ble_event(&event);
+        assert!(
+            peer_effects.is_empty(),
+            "peer NS 0x{ns:02x} AP 0x{ap:02x} must not produce a handoff action, got {peer_effects:?}"
+        );
+
+        let effects = coordinator.observe_media(
+            MediaObservation::AudioStarted,
+            std::time::Instant::now(),
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                CoordinatorEffect::StateAction(HandoffAction::ClaimBuds)
+            )),
+            "peer NS 0x{ns:02x} AP 0x{ap:02x} must not block local media claiming the Buds, got {effects:?}"
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, CoordinatorEffect::SendSwitchRequest { .. })),
+            "peer NS 0x{ns:02x} AP 0x{ap:02x} must not block local-media acquisition, got {effects:?}"
+        );
+        assert!(
+            coordinator.pending_exchange().is_some(),
+            "local media must create a pending acquisition exchange"
+        );
+        assert!(
+            coordinator.last_acquisition_skip().is_none(),
+            "peer metadata must not record an acquisition skip, got {:?}",
+            coordinator.last_acquisition_skip()
+        );
+    }
 }

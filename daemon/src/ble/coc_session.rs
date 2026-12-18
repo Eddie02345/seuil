@@ -15,16 +15,18 @@
 //! reason 1 means media playback, 2 means a phone call.
 //! Response body: `[result:1][adv id:2][address:6]`.
 
-use anyhow::{anyhow, Result};
-use bluer::l2cap::Stream;
+use anyhow::{Result, anyhow};
+use bluer::l2cap::{SecurityLevel, Stream};
 use prost::Message;
+use std::fmt;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::protocol::command::{
-    decrypt, encode_varint, encrypt, parse_frame, read_frame, McfCommand, McfPacket,
+    McfCommand, McfPacket, decrypt, encode_varint, encrypt, parse_frame, read_frame,
 };
 
 /// Handler id for the phone's Auto Switch behavior.
@@ -75,8 +77,60 @@ pub const REASON_MEDIA: u8 = 1;
 /// Reason byte for a phone-call handoff.
 pub const REASON_CALL: u8 = 2;
 
+/// Which CoC readiness check failed before the Samsung handshake. [FR-037]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadinessFailure {
+    /// The CoC socket is not connected.
+    NotConnected,
+    /// The connected CoC socket has no negotiated secure link.
+    SecurityNotNegotiated,
+}
+
+impl fmt::Display for ReadinessFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConnected => formatter.write_str("socket-not-connected"),
+            Self::SecurityNotNegotiated => formatter.write_str("negotiated-security-missing"),
+        }
+    }
+}
+
+impl std::error::Error for ReadinessFailure {}
+
+/// Observed CoC channel state checked before the Samsung handshake. [FR-037]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CocReadiness {
+    /// Whether the CoC socket reports a connected peer.
+    pub connected: bool,
+    /// Security level the kernel reports for the connected socket.
+    pub negotiated_security: Option<SecurityLevel>,
+}
+
+impl CocReadiness {
+    /// Builds readiness from observed transport state.
+    pub fn new(connected: bool, negotiated_security: Option<SecurityLevel>) -> Self {
+        Self {
+            connected,
+            negotiated_security,
+        }
+    }
+
+    /// Verifies connectivity and negotiated security before the handshake.
+    ///
+    /// [FR-037] Both checks must pass; write readiness alone is insufficient.
+    pub fn check(&self) -> std::result::Result<(), ReadinessFailure> {
+        if !self.connected {
+            return Err(ReadinessFailure::NotConnected);
+        }
+        match self.negotiated_security {
+            Some(level) if level >= SecurityLevel::High => Ok(()),
+            _ => Err(ReadinessFailure::SecurityNotNegotiated),
+        }
+    }
+}
+
 /// Outgoing work for the command channel task.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandRequest {
     /// Send a BUDS_SWITCH request to the phone.
     BudsSwitch {
@@ -119,10 +173,7 @@ pub fn advertisement_id(address: [u8; 6]) -> u16 {
 
 /// Parses a Bluetooth address string into six bytes in string order.
 pub fn parse_address(address: &str) -> Result<[u8; 6]> {
-    let digits: String = address
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .collect();
+    let digits: String = address.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if digits.len() != 12 {
         return Err(anyhow!("invalid Bluetooth address {address:?}"));
     }
@@ -185,6 +236,68 @@ fn inbound_frame_deadline(keepalive: Duration, frame: Duration) -> Duration {
     KEEPALIVE_INTERVAL + keepalive.max(frame)
 }
 
+/// Process-local count of active ready command channels. [FR-029]
+///
+/// The mutex serializes the count and the cross-process marker update so a
+/// final clear cannot interleave after a new channel publishes active state.
+static ACTIVE_CHANNEL_MARKERS: Mutex<usize> = Mutex::new(0);
+
+fn lock_active_channel_markers() -> MutexGuard<'static, usize> {
+    ACTIVE_CHANNEL_MARKERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+fn active_channel_marker_count() -> usize {
+    *lock_active_channel_markers()
+}
+
+/// Publishes channel readiness and clears the marker on every exit path,
+/// including normal close, errors, and task abort. [FR-029]
+struct DaemonChannelActivity {
+    active: bool,
+}
+
+impl DaemonChannelActivity {
+    fn new() -> Self {
+        Self { active: false }
+    }
+
+    fn activate(&mut self) {
+        if self.active {
+            return;
+        }
+        let mut count = lock_active_channel_markers();
+        if *count == 0
+            && let Err(error) = super::set_daemon_channel_active(true)
+        {
+            warn!("Could not publish active daemon channel state: {error}");
+            return;
+        }
+        *count += 1;
+        self.active = true;
+    }
+}
+
+impl Drop for DaemonChannelActivity {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut count = lock_active_channel_markers();
+        if *count == 0 {
+            return;
+        }
+        *count -= 1;
+        if *count == 0
+            && let Err(error) = super::set_daemon_channel_active(false)
+        {
+            warn!("Could not clear daemon channel state: {error}");
+        }
+    }
+}
+
 /// Runs the command channel until the transport closes.
 ///
 /// Sends the ready event immediately, then serves outgoing requests and
@@ -200,8 +313,10 @@ pub async fn run_command_channel(
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut sequence = 0u64;
+    let mut channel_activity = DaemonChannelActivity::new();
 
     send_ready(&mut writer, &session_key, &mut sequence).await?;
+    channel_activity.activate();
     info!("Auto Switch ready event sent; command channel active");
 
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
@@ -520,5 +635,107 @@ mod tests {
     #[test]
     fn address_parsing_matches_string_order() {
         assert_eq!(parse_address("11:22:33:44:55:66").unwrap(), BUDS);
+    }
+
+    #[test]
+    fn readiness_requires_connected_socket_with_negotiated_security() {
+        assert_eq!(
+            CocReadiness::new(true, Some(SecurityLevel::High)).check(),
+            Ok(())
+        );
+        assert_eq!(
+            CocReadiness::new(true, Some(SecurityLevel::Fips)).check(),
+            Ok(())
+        );
+        assert_eq!(
+            CocReadiness::new(false, Some(SecurityLevel::High)).check(),
+            Err(ReadinessFailure::NotConnected)
+        );
+        assert_eq!(
+            CocReadiness::new(true, None).check(),
+            Err(ReadinessFailure::SecurityNotNegotiated)
+        );
+        assert_eq!(
+            CocReadiness::new(true, Some(SecurityLevel::Sdp)).check(),
+            Err(ReadinessFailure::SecurityNotNegotiated)
+        );
+        assert_eq!(
+            ReadinessFailure::SecurityNotNegotiated.to_string(),
+            "negotiated-security-missing"
+        );
+    }
+
+    #[test]
+    fn channel_activity_marker_sets_and_clears_on_drop() {
+        let _lock = super::super::lock_xdg_runtime_test();
+        let _runtime = super::super::XdgRuntimeTestDir::new("activity-roundtrip");
+        assert!(!super::super::daemon_channel_active());
+
+        let mut first = DaemonChannelActivity::new();
+        first.activate();
+        assert!(super::super::daemon_channel_active());
+        first.activate();
+        assert_eq!(active_channel_marker_count(), 1);
+
+        let mut second = DaemonChannelActivity::new();
+        second.activate();
+        assert_eq!(active_channel_marker_count(), 2);
+        drop(first);
+        assert!(
+            super::super::daemon_channel_active(),
+            "an overlapping channel keeps the marker published"
+        );
+        assert_eq!(active_channel_marker_count(), 1);
+        drop(second);
+        assert!(!super::super::daemon_channel_active());
+        assert_eq!(active_channel_marker_count(), 0);
+
+        drop(DaemonChannelActivity::new());
+    }
+
+    #[test]
+    fn concurrent_channel_activity_publish_and_clear_serialize() {
+        let _lock = super::super::lock_xdg_runtime_test();
+        let _runtime = super::super::XdgRuntimeTestDir::new("activity-concurrent");
+        assert!(!super::super::daemon_channel_active());
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..20 {
+                    let mut activity = DaemonChannelActivity::new();
+                    activity.activate();
+                    assert!(
+                        crate::ble::daemon_channel_active(),
+                        "activation must publish before returning"
+                    );
+                    drop(activity);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("channel activity worker joins");
+        }
+        assert_eq!(active_channel_marker_count(), 0);
+        assert!(!super::super::daemon_channel_active());
+    }
+
+    #[test]
+    fn channel_activity_marker_rolls_back_when_publish_fails() {
+        let _lock = super::super::lock_xdg_runtime_test();
+        let runtime = super::super::XdgRuntimeTestDir::new("activity-failure");
+        let state_dir = runtime.path().join("seuil");
+        std::os::unix::fs::symlink(runtime.path().join("blocked"), &state_dir)
+            .expect("create blocking state dir symlink");
+        let mut activity = DaemonChannelActivity::new();
+        activity.activate();
+        assert!(!activity.active);
+        assert_eq!(active_channel_marker_count(), 0);
+        assert!(!super::super::daemon_channel_active());
+        drop(activity);
+        assert_eq!(active_channel_marker_count(), 0);
     }
 }

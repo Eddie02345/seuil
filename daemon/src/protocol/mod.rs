@@ -87,6 +87,66 @@ impl BleHeader {
     }
 }
 
+/// Peer NS bit 2: the peer is associated to a Wi-Fi network. [FR-035]
+pub const PEER_NS_WIFI_ASSOCIATED: u8 = 0x04;
+
+/// Derived peer access-point byte from a six-byte Wi-Fi BSSID. [FR-035]
+///
+/// The BSSID is folded byte-for-byte with XOR so peers on the same access
+/// point compare equal while the full address stays out of the one-byte AP
+/// field. Access-point comparison uses this value.
+pub fn derive_peer_ap_from_bssid(bssid: &[u8; 6]) -> u8 {
+    bssid.iter().fold(0u8, |folded, byte| folded ^ byte)
+}
+
+/// Alias for [`derive_peer_ap_from_bssid`]. [FR-035]
+pub fn peer_ap_from_bssid(bssid: &[u8; 6]) -> u8 {
+    derive_peer_ap_from_bssid(bssid)
+}
+
+/// Peer device-context network metadata. [FR-035]
+///
+/// Peer NS and AP are network metadata only and never feed audio-state parsing
+/// or handoff audio state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerNetworkContext {
+    /// Peer NS network-status bitset.
+    pub network_status: u8,
+    /// Peer AP byte for Continuity access-point comparison.
+    pub access_point: Option<u8>,
+}
+
+impl PeerNetworkContext {
+    /// True when peer NS bit 2 (`0x04`) reports Wi-Fi association. [FR-035]
+    pub fn wifi_associated(&self) -> bool {
+        self.network_status & PEER_NS_WIFI_ASSOCIATED != 0
+    }
+
+    /// Alias for [`Self::wifi_associated`].
+    pub fn is_wifi_associated(&self) -> bool {
+        self.wifi_associated()
+    }
+
+    /// Builds peer metadata from a device context and an optional Wi-Fi BSSID.
+    ///
+    /// When a BSSID is present the AP byte is derived from it; otherwise the
+    /// advertisement's optional AP byte is exposed as network metadata.
+    pub fn from_context(context: &DeviceContext, bssid: Option<&[u8; 6]>) -> Self {
+        let access_point = bssid
+            .map(derive_peer_ap_from_bssid)
+            .or_else(|| context.peer_ap_byte());
+        Self {
+            network_status: context.notification_state,
+            access_point,
+        }
+    }
+
+    /// Compares this peer's access point with a Wi-Fi BSSID. [FR-035]
+    pub fn matches_bssid(&self, bssid: &[u8; 6]) -> bool {
+        self.access_point == Some(derive_peer_ap_from_bssid(bssid))
+    }
+}
+
 /// Device context parsed from the BLE advertisement
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceContext {
@@ -98,7 +158,8 @@ pub struct DeviceContext {
     pub notification_state: u8,
     /// Feature/capability flags byte
     pub features: u8,
-    /// Audio playback info (short), present only when NS bit 2 is set
+    /// Audio playback info (short), present only when NS bit 2 is set.
+    /// In peer device context the optional byte is peer network metadata (AP).
     pub audio_playback: Option<u16>,
 }
 
@@ -108,7 +169,8 @@ impl DeviceContext {
         self.notification_state & 0x02 != 0
     }
 
-    /// NS flag: audio playback present (bit 2)
+    /// NS flag: audio playback present (bit 2). In peer context this same bit
+    /// is Wi-Fi association, exposed through [`Self::peer_wifi_associated`].
     pub fn ns_flag_has_ap(&self) -> bool {
         self.notification_state & 0x04 != 0
     }
@@ -123,7 +185,47 @@ impl DeviceContext {
         self.notification_state & 0x20 != 0
     }
 
-    /// Audio state for Buds devices (from byte 9 of manufacturer data)
+    /// Peer NS network-status bitset. [FR-035][DEC-006]
+    pub fn peer_network_status(&self) -> u8 {
+        self.notification_state
+    }
+
+    /// Alias for [`Self::peer_network_status`] exposed as peer NS.
+    pub fn peer_ns(&self) -> u8 {
+        self.peer_network_status()
+    }
+
+    /// True when peer NS bit 2 reports Wi-Fi association. [FR-035][DEC-006]
+    pub fn peer_wifi_associated(&self) -> bool {
+        self.notification_state & PEER_NS_WIFI_ASSOCIATED != 0
+    }
+
+    /// Peer AP byte for Continuity access-point comparison, when present.
+    /// [FR-035][DEC-006]
+    ///
+    /// Both parse paths store the one-byte AP field zero-extended in
+    /// `audio_playback`, so conversion never truncates a wider value.
+    pub fn peer_ap_byte(&self) -> Option<u8> {
+        self.audio_playback
+            .and_then(|value| u8::try_from(value).ok())
+    }
+
+    /// Alias for [`Self::peer_ap_byte`] exposed as peer AP.
+    pub fn peer_ap(&self) -> Option<u8> {
+        self.peer_ap_byte()
+    }
+
+    /// Peer network metadata for this context, optionally deriving AP from a
+    /// Wi-Fi BSSID. [FR-035]
+    pub fn peer_network(&self, bssid: Option<&[u8; 6]>) -> PeerNetworkContext {
+        PeerNetworkContext::from_context(self, bssid)
+    }
+
+    /// Audio state for Buds devices (from byte 9 of manufacturer data).
+    ///
+    /// [FR-035][DEC-006] This earbud-format NS audio-state mapping is unchanged:
+    /// 0x48 Streaming, 0x08 Idle, everything else Disconnected. Peer NS/AP
+    /// network metadata is never passed through this mapping.
     pub fn buds_audio_state(&self) -> AudioState {
         match self.notification_state & 0xF8 {
             0x08 => AudioState::Idle,
@@ -323,3 +425,75 @@ pub const BUDS_BASE_PATTERN: [u8; 10] =
 pub const BUDS_NON_MATCH_MASK: [u8; 10] =
     [0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78];
 pub const BUDS_MATCH_MASK: [u8; 10] = [0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(notification_state: u8, audio_playback: Option<u16>) -> DeviceContext {
+        DeviceContext {
+            coc: 0x0080,
+            device_state: 0,
+            notification_state,
+            features: 0,
+            audio_playback,
+        }
+    }
+
+    #[test]
+    fn peer_ns_bit2_reports_wifi_association_metadata() {
+        let peer = context(PEER_NS_WIFI_ASSOCIATED, Some(0x4a));
+        assert_eq!(peer.peer_network_status(), PEER_NS_WIFI_ASSOCIATED);
+        assert!(peer.peer_wifi_associated());
+        assert_eq!(peer.peer_ap_byte(), Some(0x4a));
+        let metadata = peer.peer_network(None);
+        assert!(metadata.wifi_associated());
+        assert_eq!(metadata.access_point, Some(0x4a));
+        assert!(!context(0x08, None).peer_wifi_associated());
+    }
+
+    #[test]
+    fn peer_ap_derives_from_the_wifi_bssid() {
+        let bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let expected = 0x02 ^ 0x11 ^ 0x22 ^ 0x33 ^ 0x44 ^ 0x55;
+        assert_eq!(derive_peer_ap_from_bssid(&bssid), expected);
+        assert_eq!(peer_ap_from_bssid(&bssid), expected);
+        let peer = context(PEER_NS_WIFI_ASSOCIATED, Some(0x00));
+        let metadata = peer.peer_network(Some(&bssid));
+        assert_eq!(metadata.access_point, Some(expected));
+    }
+
+    #[test]
+    fn earbud_ns_audio_state_mapping_is_unchanged() {
+        assert_eq!(
+            context(0x48, None).buds_audio_state(),
+            AudioState::Streaming
+        );
+        assert_eq!(context(0x08, None).buds_audio_state(), AudioState::Idle);
+        assert_eq!(
+            context(0x00, None).buds_audio_state(),
+            AudioState::Disconnected
+        );
+    }
+
+    #[test]
+    fn peer_ns_and_ap_do_not_change_audio_state() {
+        let baseline = context(0x48, Some(0x00)).buds_audio_state();
+        let with_ap = context(0x48, Some(0x7f));
+        assert_eq!(with_ap.peer_ap_byte(), Some(0x7f));
+        assert_eq!(with_ap.buds_audio_state(), baseline);
+        let wifi = context(0x4c, Some(0x00));
+        assert!(wifi.peer_wifi_associated());
+        assert_eq!(wifi.buds_audio_state(), baseline);
+    }
+
+    #[test]
+    fn peer_ap_conversion_never_truncates_a_wider_value() {
+        let too_wide = context(PEER_NS_WIFI_ASSOCIATED, Some(0x1234));
+        assert_eq!(too_wide.peer_ap_byte(), None);
+        let bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 9];
+        let metadata = context(PEER_NS_WIFI_ASSOCIATED, None).peer_network(Some(&bssid));
+        assert!(metadata.matches_bssid(&bssid));
+        assert!(!metadata.matches_bssid(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x08]));
+    }
+}

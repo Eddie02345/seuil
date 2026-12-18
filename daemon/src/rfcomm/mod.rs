@@ -195,7 +195,10 @@ where
             let header = u16::from_le_bytes([buffer[1], buffer[2]]);
             let size = (header & buds_spp::SIZE_MASK) as usize;
             if size < 3 {
-                warn!(address, size, "Dropping a Buds SPP frame with an invalid size");
+                warn!(
+                    address,
+                    size, "Dropping a Buds SPP frame with an invalid size"
+                );
                 buffer.drain(..1);
                 continue;
             }
@@ -211,7 +214,10 @@ where
             // [FR-013] Process the SET_SEAMLESS_CONNECTION acknowledgement.
             if msg_id == MsgId::SetSeamlessConnection.to_u8() {
                 let enabled = payload.first() == Some(&0x01);
-                info!(address, enabled, "Buds acknowledged SET_SEAMLESS_CONNECTION");
+                info!(
+                    address,
+                    enabled, "Buds acknowledged SET_SEAMLESS_CONNECTION"
+                );
             } else {
                 debug!(address, msg_id, "Buds SPP frame received");
             }

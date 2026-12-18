@@ -1,7 +1,7 @@
 # Seuil SteamOS Hardening Sprint: User Requirements Document
 
-**Version:** 1.0
-**Date:** 2026-11-18
+**Version:** 1.1
+**Date:** 2026-12-18
 **Author:** [Author]
 **Status:** DRAFT
 
@@ -26,7 +26,7 @@
 
 | ID | Requirement | Stakeholder | Traces to | Priority |
 |----|-------------|-------------|-----------|----------|
-| UR-001 | The Steam Deck user shall be able to install seuil from a prebuilt release artifact into their home directory without a compiler toolchain and have the service start and stay started across Gaming Mode and Desktop Mode switches. | Deck user | BR-002 | Must |
+| UR-001 | The Steam Deck user shall be able to install seuil from a prebuilt release artifact into their home directory without a compiler toolchain and have the service start and stay started across Gaming Mode and Desktop Mode switches. The portable `~/.local/bin` path stays the documented default, and setup also supports packaged executable paths such as `/usr/bin/seuil` by writing the running executable path into the unit. | Deck user, packaged-install user | BR-002 | Must |
 | UR-002 | The user shall be able to run one diagnostic command that reports each runtime dependency and service state, separates blocking from advisory problems, and states what to do next, including that first-run setup belongs in Desktop Mode. | Deck user, desktop user | BR-003 | Must |
 | UR-003 | The desktop user shall experience handoffs that do not flip rapidly between the phone and Linux and never lose the media link mid-handoff. | Desktop user | BR-001, BR-005 | Must |
 | UR-004 | The gamer shall have the Buds stay with the current host unless real, audible media or game audio is playing; silent tabs, muted players, UI sounds, and voice-chat streams shall not trigger a media handoff, and an active call shall be honored as a call. | Gamer, desktop user | BR-005 | Must |
@@ -40,7 +40,7 @@
 
 - **Primary actor:** Deck user
 - **Precondition:** SteamOS 3.x, Desktop Mode available, network access
-- **Success guarantee:** Binary at `~/.local/bin/seuil`, user unit enabled, doctor exits 0 after Desktop Mode setup
+- **Success guarantee:** Binary at `~/.local/bin/seuil` (portable default) or a packaged path such as `/usr/bin/seuil`, user unit enabled with the running executable path, doctor exits 0 after Desktop Mode setup
 - **Main scenario:** Download via the prebuilt install path; run setup once in Desktop Mode; verify with doctor; reboot into Gaming Mode and confirm the service is active
 - **Key extensions:** sdptool absent (startup continues, doctor reports the degradation); credentials absent (doctor fails with the Desktop Mode setup instruction)
 
@@ -110,3 +110,4 @@
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
 | 1.0 | 2026-11-18 | [Author] | Initial draft |
+| 1.1 | 2026-12-18 | [Author] | Extended UR-001 and UC-001 for packaged executable path support while retaining `~/.local/bin` as the documented default (delta `URD-seuil-open-issues.md`) |

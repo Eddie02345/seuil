@@ -1,7 +1,7 @@
 # Seuil SteamOS Hardening Sprint: Functional and Non-Functional Requirements
 
-**Version:** 1.0
-**Date:** 2026-11-18
+**Version:** 1.1
+**Date:** 2026-12-18
 **Author:** [Author]
 **Status:** DRAFT
 
@@ -38,7 +38,7 @@
 | FR-013 | The daemon SHALL route auto switch traffic per the settled transport split: phone-directed commands over the BLE L2CAP CoC and Buds opcodes (SET_SEAMLESS_CONNECTION and its acknowledgement) over RFCOMM SPP, with the Buds SPP frame parser rejecting short or malformed frames without panicking. | UR-003, UR-005 | Must | See 2.13 |
 | FR-014 | The daemon SHALL prevent concurrency faults with observable outcomes: a closed channel leaves no entry that blocks future dials to that peer, one peer's blocked channel does not stall other peers, and a hung connect attempt does not accumulate duplicates. | UR-005 | Must | See 2.14 |
 | FR-015 | Discovery restarts SHALL stop the previous session before reapplying filters, a rejected discovery filter SHALL produce a visible warning, and the advertiser SHALL retry registration failures with backoff instead of exiting. | UR-005 | Must | See 2.15 |
-| FR-016 | The media monitor SHALL treat a stream as active only while it is RUNNING and its peak stays above -60 dBFS across a 200 ms window, SHALL exclude capture-side and communication-class streams, and SHALL expose the threshold and window as config.toml keys with those defaults. | UR-004 | Must | See 2.16 |
+| FR-016 | The media monitor SHALL treat a stream as active only while it is RUNNING and its peak stays above -60 dBFS across a 200 ms window, SHALL parse `pactl` State with absent defaulting to running, explicit State honored, `Corked: yes` paused, and other explicit non-RUNNING states inactive, SHALL exclude capture-side and communication-class streams, SHALL expose the threshold and window as config.toml keys with those defaults, and SHALL add a configurable `stop_hold_ms` defaulting to 800 ms applied only to stop transitions. | UR-004 | Must | See 2.16 |
 | FR-017 | An active HFP call SHALL block media-reason handoffs, call-reason switching SHALL remain allowed during HFP, and the call guard SHALL be scoped to call-reason responses rather than cleared by any response. | UR-004, UR-003 | Must | See 2.17 |
 | FR-018 | Probe or service failures SHALL NOT fabricate activity edges: a failed probe SHALL hold the last known state rather than emitting a stop followed by a start, probes SHALL be timeout-bounded, and the monitor task SHALL be supervised so its death is visible and recoverable. | UR-004, UR-005 | Must | See 2.18 |
 | FR-019 | On a release request the daemon SHALL verify the pause succeeded and complete profile teardown before answering the phone, and on a granted switch it SHALL retry the A2DP connect; a call-reason response SHALL NOT trigger an A2DP pull. | UR-003, UR-004 | Must | See 2.19 |
@@ -55,7 +55,7 @@
 **Traces to:** UR-002, UR-007
 **Priority:** Must
 
-Blocking checks: BlueZ reachable on D-Bus, adapter powered, PipeWire socket present, credentials present, CoC PSM observed. Advisory checks: bluetoothd experimental interfaces, user unit enabled, SteamOS/Deck detected.
+Blocking checks: BlueZ reachable on D-Bus, adapter powered, PipeWire socket present, credentials present, CoC PSM observed (with an active-channel note when the daemon channel is active). Advisory checks: bluetoothd experimental interfaces, user unit enabled, SteamOS/Deck detected.
 
 ##### Scenario: Healthy system
 
@@ -77,9 +77,17 @@ Blocking checks: BlueZ reachable on D-Bus, adapter powered, PipeWire socket pres
 - **THEN** the PSM line reports the observed 0x0081 and notes 128 as the default constant
 - **AND** the line does not fail merely because the value differs from the default
 
+##### Scenario: PSM check passes with active daemon channel
+
+- **GIVEN** the PSM is observed and the daemon reports its channel active
+- **WHEN** the user runs `seuil doctor`
+- **THEN** the PSM line reports pass with a note that the daemon channel is active
+- **AND** doctor skips the second connect probe
+- **AND** the exit code is 0 when no blocking check fails
+
 ##### Scenario: PSM check fails on connect failure
 
-- **GIVEN** the observed PSM whose CoC connect fails
+- **GIVEN** no active daemon channel exists and the observed PSM CoC connect fails
 - **WHEN** the user runs `seuil doctor`
 - **THEN** the PSM check fails naming the connect failure
 - **AND** the exit code is 1
@@ -461,7 +469,7 @@ Blocking checks: BlueZ reachable on D-Bus, adapter powered, PipeWire socket pres
 
 #### 2.16 FR-016: Active-audio peak-window rule
 
-**Statement:** The media monitor SHALL treat a stream as active only while it is RUNNING and its peak stays above -60 dBFS across a 200 ms window, SHALL exclude capture-side and communication-class streams, and SHALL expose the threshold and window as config.toml keys with those defaults.
+**Statement:** The media monitor SHALL treat a stream as active only while it is RUNNING and its peak stays above -60 dBFS across a 200 ms window, SHALL parse `pactl` State with absent defaulting to running, explicit State honored, `Corked: yes` paused, and other explicit non-RUNNING states inactive, SHALL exclude capture-side and communication-class streams, SHALL expose the threshold and window as config.toml keys with those defaults, and SHALL add a configurable `stop_hold_ms` defaulting to 800 ms applied only to stop transitions.
 **Traces to:** UR-004
 **Priority:** Must
 
@@ -488,6 +496,20 @@ Blocking checks: BlueZ reachable on D-Bus, adapter powered, PipeWire socket pres
 - **GIVEN** config.toml sets a different threshold or window
 - **WHEN** the monitor runs
 - **THEN** the configured values are used
+
+##### Scenario: pactl State parsing
+
+- **GIVEN** a Debian 13 `pactl` sink-input block with no `State:` line, and blocks with explicit State or `Corked: yes`
+- **WHEN** the monitor parses them
+- **THEN** absent State defaults to running, explicit non-RUNNING states are inactive, and `Corked: yes` is paused
+
+##### Scenario: Bursty stop held for stop_hold_ms
+
+- **GIVEN** active media and `stop_hold_ms` at its 800 ms default
+- **WHEN** a stop sample arrives and activity resumes before the hold expires
+- **THEN** no stop edge is emitted
+- **AND** a sustained stop past the hold emits one stop edge
+- **AND** the start transition keeps the 200 ms window
 
 #### 2.17 FR-017: Call-aware handoff policy
 
@@ -736,7 +758,7 @@ Blocking checks: BlueZ reachable on D-Bus, adapter powered, PipeWire socket pres
 
 | ID | Requirement | Traces to | Metric |
 |----|-------------|-----------|--------|
-| NFR-001 | The media monitor SHALL settle an activity-state change within 1 s of the underlying stream change at default settings. | FR-016 | Detection latency bound, testable with a synthetic stream |
+| NFR-001 | The media monitor SHALL settle an idle-to-active change within 1 s of the underlying stream change at default settings; stop transitions SHALL settle no later than `stop_hold_ms` (default 800 ms) plus one poll interval after the underlying stop. | FR-016 | Start-transition latency bound and stop-transition bound measured including hold and poll interval, testable with a synthetic stream |
 
 #### 3.2 Security
 
@@ -761,7 +783,7 @@ Blocking checks: BlueZ reachable on D-Bus, adapter powered, PipeWire socket pres
 
 | ID | Requirement | Traces to | Metric |
 |----|-------------|-----------|--------|
-| NFR-006 | All user-installed state SHALL live under `$HOME` at the settled paths: binary at `~/.local/bin`, config and credentials at `~/.config/seuil/`, user unit at `~/.config/systemd/user/`; any suggested `/etc` change documents the SteamOS allowlist caveat; the portable artifact runs on glibc 2.31 or newer with no OpenSSL linkage. | BR-002 | Path inventory plus linkage check in CI |
+| NFR-006 | The portable install default SHALL live under `$HOME` at the settled paths: binary at `~/.local/bin`, config and credentials at `~/.config/seuil/`, user unit at `~/.config/systemd/user/`; setup SHALL also support packaged executable paths such as `/usr/bin/seuil` by writing the running executable path into unit ExecStart with systemd quoting; any suggested `/etc` change documents the SteamOS allowlist caveat; the portable artifact runs on glibc 2.31 or newer with no OpenSSL linkage. | BR-002 | Path inventory, setup path tests, plus linkage check in CI |
 
 #### 3.6 Maintainability
 
@@ -793,7 +815,7 @@ Blocking checks: BlueZ reachable on D-Bus, adapter powered, PipeWire socket pres
 
 - Rust 2024 edition, bluer 0.17, zbus 5, tokio; the Bluetooth stack is BlueZ over D-Bus and kernel L2CAP.
 - The transport split is fixed: phone commands over the BLE CoC, Buds opcodes over SPP (docs/PROTOCOL_SPEC.md section 1).
-- Install layout is fixed per the settled decision; no path moves.
+- Install layout default is fixed per the settled decision: `~/.local/bin` stays the documented portable default, and setup writes the running executable path into ExecStart to support packaged installs such as `/usr/bin/seuil`.
 - SteamOS immutability: no rootfs writes, `/etc` only via the documented caveat.
 
 ### 6. Traceability matrix
@@ -816,6 +838,7 @@ Orphans: none. Dead ends: none.
 | backoff | CoC connect retry delay doubling from 1 s to a 60 s cap |
 | format byte | The manufacturer-data byte carrying type and format flags; readable at offset 2 or 3 until a capture settles it |
 | peak-window rule | RUNNING plus peak above -60 dBFS sustained over 200 ms |
+| stop hold | `stop_hold_ms`, default 800 ms, applied only to stop transitions |
 | communication-class stream | PipeWire stream classified for voice or call use |
 | call guard | State that suppresses media handoffs during a call, scoped to call-reason responses |
 | stale sender | A channel-map entry whose task has exited, blocking redials |
@@ -826,3 +849,4 @@ Orphans: none. Dead ends: none.
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
 | 1.0 | 2026-11-18 | [Author] | Initial draft from the four audits and settled decisions |
+| 1.1 | 2026-12-18 | [Author] | Amended FR-001 doctor active-channel scenario, FR-016 with pactl State parsing and stop hold, NFR-001 latency scope, and NFR-006 packaged executable path (delta `FR-NFR-seuil-open-issues.md`) |
