@@ -34,7 +34,10 @@ shown and the conflict is tagged.
 | RFCOMM SPP | Buds opcodes (`SET_SEAMLESS_CONNECTION` and its acknowledgement), resource sharing, copy/paste | UUID `3A622E58-C035-4A26-928C-5601DDE7C657` | observed |
 | L2CAP CoC | Phone-directed auto switch commands (`BUDS_SWITCH` request/response, ready events, get-device-state); Samsung proprietary stream, PSM negotiated | `listenUsingInsecureL2capChannel()` | observed |
 
-The BLE path consumes advertisements from earbuds and peer devices. After the
+The BLE path consumes advertisements from earbuds and peer devices. Peer
+device context carries NS as a network-status bitset and an AP byte derived
+from the Wi-Fi BSSID (section 2.11); earbud-format NS audio-state parsing is
+unchanged (section 2.6). After the
 account handshake, phone-directed auto switch commands travel over the BLE
 L2CAP CoC (section 5.5): the BUDS_SWITCH request and response, ready events,
 get-device-state, and the channel keepalive. `[VERIFIED live]` Buds opcodes
@@ -197,7 +200,7 @@ fallback anchor at absolute offset 9 with the record-local byte.
 | Bit | Mask | Meaning | Evidence |
 |---|---|---|---|
 | 1 | `0x02` | Feature flag | observed |
-| 2 | `0x04` | Audio playback indicator (`AP` field present) | observed |
+| 2 | `0x04` | Audio playback indicator (`AP` field present); in peer device context bit 2 indicates Wi-Fi association instead (section 2.11) | observed |
 | 4 | `0x10` | SCPM remote-revision API support | observed |
 | 5 | `0x20` | Secondary flag | observed |
 
@@ -359,6 +362,38 @@ A state TLV drives auto switch decisions `[VERIFIED]`
 The byte at index 3 here belongs to a decrypted TLV value, not the
 advertisement header. `[NEEDS VALIDATION]` for the exact TLV wrapper and
 whether index 3 is always a type byte.
+
+### 2.11 Peer device context: NS as network status and AP derivation
+
+Earbud and phone advertisements share the Ctx record shape (section 2.5), but
+the `NS` byte carries a different meaning in peer device context. Verified
+against a Galaxy A54 peer (`[VERIFIED]`, live observation on 2026-12-18):
+
+| Peer NS bit | Mask | Meaning | Evidence |
+|---|---|---|---|
+| 2 | `0x04` | Wi-Fi association (peer is associated to a Wi-Fi network) | verified on Galaxy A54 |
+
+In peer context, `NS` is a network-status bitset and network metadata only:
+
+```text
+peer NS  : network-status bitset; bit 2 (0x04) = associated to Wi-Fi
+peer AP  : access-point byte derived from the peer's Wi-Fi BSSID
+```
+
+The optional `AP` byte in peer context derives from the Wi-Fi BSSID and is
+used for Continuity access-point comparison, not for audio playback info as
+the earbud-side `AP` field in section 2.5 is. `[VERIFIED]` on Galaxy A54.
+
+Peer NS and AP are network metadata. They SHALL NOT be fed into audio-state
+parsing or handoff audio state: the earbud-format NS audio-state mapping in
+section 2.6 (`0x48` streaming, `0x08` idle, other disconnected) is unchanged
+and still applies only to earbud-format advertisements. Call policy consumes
+an explicit call-state observation rather than inferring call state from peer
+NS or audio-state bytes.
+
+This narrows the earlier NS audio-state decision (`DECISIONS.md:12`) for peer
+context only. The verified mapping is also recorded in
+`docs/decisions/006-galaxy-a54-peer-ns-ap-mapping.md`.
 
 ---
 

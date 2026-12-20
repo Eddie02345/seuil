@@ -1,0 +1,17 @@
+flowchart TD
+  subgraph Observation sources
+    MEDIA[Media monitor: pactl with LC_ALL=C, State mapping, stop_hold_ms 800]
+    WATCH[Connection watchers]
+    CALL[Explicit call-state observation]
+  end
+  MEDIA -->|media activity observation| COORD[Handoff coordinator: sole transfer authority]
+  WATCH -->|connection observations| COORD
+  CALL -->|call state| COORD
+  COORD -->|latest desired advertising state| ADV[Advertiser renders desired state]
+  COORD -->|acquisition decision| GATE{Linux holds Buds audio profile?}
+  GATE -->|yes, skip and record reason| SKIP[Acquisition skipped]
+  GATE -->|no, residual generic BlueZ allowed| READY{CoC socket connected and security negotiated?}
+  READY -->|yes| HS[Samsung handshake starts]
+  READY -->|no| NOHS[No handshake, log failure]
+  COORD -->|only current pending exchange| PULL[A2DP pull once]
+  OWN[Profile ownership and route readiness instrumentation] -.->|credential-free records| LOG[Observable logs and diagnostics]

@@ -118,6 +118,28 @@ fn custom_media_threshold_and_window_override_the_defaults() {
     assert_eq!(cfg.media_window(), Duration::from_millis(350));
 }
 
+// [FR-026 | UR-008 | NFR-008 | spec-open-issues-fixes Requirement "PipeWire
+// state mapping and stop hold" Scenario "Bursty stop held for stop_hold_ms"]
+// Default boundary: stop_hold_ms defaults to 800 ms.
+#[test]
+fn default_config_carries_the_settled_stop_hold() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _dir = with_config(None);
+    let cfg = config::load_strict().expect("an absent config.toml must load defaults");
+    assert_eq!(cfg.stop_hold(), Duration::from_millis(800));
+}
+
+// [FR-026 | UR-008 | NFR-008 | spec-open-issues-fixes Requirement "PipeWire
+// state mapping and stop hold" Scenario "stop_hold_ms configurable"]
+// A custom stop_hold_ms overrides the 800 ms default.
+#[test]
+fn custom_stop_hold_ms_overrides_the_default() {
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _dir = with_config(Some("stop_hold_ms = 1600\n"));
+    let cfg = config::load_strict().expect("a valid config.toml must load");
+    assert_eq!(cfg.stop_hold(), Duration::from_millis(1600));
+}
+
 // [FR-022 | FR-NFR 2.22 Scenario "TOML typo aborts"] A config.toml with a
 // syntax error aborts loading with an error naming the file.
 #[test]

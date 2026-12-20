@@ -15,6 +15,8 @@ pub mod handshake;
 pub use credentials::{Credentials, data_path as credentials_path};
 
 use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -682,7 +684,7 @@ impl SamsungOAuth {
             .ok_or_else(|| AuthError::Protocol("loopback redirect URI has no port".into()))?;
         let listener = TcpListener::bind((host.as_str(), port)).await?;
         info!(port, "Waiting for the Samsung sign-in callback");
-        open_browser(sign_in_uri).await;
+        open_browser(sign_in_uri);
 
         let accept = tokio::time::timeout(CALLBACK_TIMEOUT, listener.accept())
             .await
@@ -731,9 +733,7 @@ impl SamsungOAuth {
         let registration = match browser::CallbackRegistration::install() {
             Ok(registration) => Some(registration),
             Err(error) => {
-                eprintln!(
-                    "warning: could not register the ms-app:// callback: {error}"
-                );
+                eprintln!("warning: could not register the ms-app:// callback: {error}");
                 None
             }
         };
@@ -749,7 +749,7 @@ impl SamsungOAuth {
              Firefox may log \"Prevented navigation ... unknown protocol\"; that is normal\n\
              when it has no handler for ms-app://, and the URL in that message still works."
         );
-        open_browser(sign_in_uri).await;
+        open_browser(sign_in_uri);
 
         let stdin = read_stdin_line();
         let socket = async {
@@ -1142,15 +1142,43 @@ fn sanitize_code(value: &str) -> String {
         .collect()
 }
 
-async fn open_browser(url: &str) {
-    let target = url.to_string();
-    match tokio::task::spawn_blocking(move || open::that(target)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            warn!(error = %e, "Could not launch a browser; open the printed URL manually")
+/// Spawns `xdg-open` detached and returns without waiting for its exit.
+///
+/// [FR-027] Setup keeps polling the OAuth callback socket and stdin even when
+/// the browser stays open or `xdg-open` hangs. A spawn failure is reported with
+/// the URL the user can open manually.
+fn open_browser(url: &str) {
+    open_browser_with("xdg-open", url);
+}
+
+fn open_browser_with(program: &str, url: &str) {
+    match spawn_browser(program, url) {
+        Ok(mut child) => {
+            // Reap the direct child in the background; the browser process
+            // itself keeps running after setup exits.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
-        Err(e) => warn!(error = %e, "Browser launch task failed"),
+        Err(error) => {
+            eprintln!("{}", browser_failure_notice(url, &error));
+            warn!(error = %error, "Could not launch a browser; printed the URL for manual sign-in");
+        }
     }
+}
+
+fn browser_failure_notice(url: &str, error: &std::io::Error) -> String {
+    format!("warning: could not launch a browser ({error}); open this URL manually:\n{url}")
+}
+
+pub(crate) fn spawn_browser(program: &str, url: &str) -> std::io::Result<Child> {
+    Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
 }
 
 /// Strips whitespace and the quotes browsers add when copying a URL from the
@@ -1220,6 +1248,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
+    static BROWSER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct PathGuard(Option<std::ffi::OsString>);
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            // SAFETY: callers hold BROWSER_TEST_LOCK while PATH is overridden.
+            unsafe {
+                match self.0.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    fn wait_for_marker(path: &std::path::Path, expected: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(opened) = std::fs::read_to_string(path) {
+                assert_eq!(opened, expected);
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the browser program must receive the sign-in URL"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn bluetooth_addresses_normalize() {
         assert_eq!(
@@ -1287,11 +1346,8 @@ mod tests {
 
     #[test]
     fn callback_input_extracts_the_url_from_a_firefox_console_line() {
-        let expected =
-            "ms-app://s-1-15-2-4027708247/?code=abc&state=encrypted&state=new";
-        let line = format!(
-            "Prevented navigation to “{expected}” due to an unknown protocol."
-        );
+        let expected = "ms-app://s-1-15-2-4027708247/?code=abc&state=encrypted&state=new";
+        let line = format!("Prevented navigation to “{expected}” due to an unknown protocol.");
         assert_eq!(normalize_callback_input(&line), expected);
         assert_eq!(parse_callback_url(&line).unwrap().scheme(), "ms-app");
     }
@@ -1357,5 +1413,126 @@ mod tests {
         );
         assert_eq!(parse_pretty_hostname("PRETTY_HOSTNAME=\"\"\n"), None);
         assert!(!local_device_name().trim().is_empty());
+    }
+
+    #[test]
+    fn browser_launch_is_detached_and_does_not_wait_for_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = BROWSER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir =
+            std::env::temp_dir().join(format!("seuil-browser-detached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("xdg-open");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = std::time::Instant::now();
+        let mut child =
+            spawn_browser(script.to_str().unwrap(), "https://example.test/sign-in").unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "launch must return without waiting for the browser"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the launched process must keep running after launch returns"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_open_with_launches_detached_and_continues() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = BROWSER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir = std::env::temp_dir().join(format!("seuil-browser-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("xdg-open");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' \"$1\" > \"${0%/*}/opened-url\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let url = "https://example.test/sign-in?state=abc";
+
+        let started = std::time::Instant::now();
+        open_browser_with(script.to_str().unwrap(), url);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "launch must not wait for the browser process"
+        );
+
+        wait_for_marker(&dir.join("opened-url"), url);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_browser_launches_xdg_open_from_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = BROWSER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let dir = std::env::temp_dir().join(format!("seuil-browser-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("xdg-open");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' \"$1\" > \"${0%/*}/opened-url\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let original_path = std::env::var_os("PATH");
+        let mut path = std::ffi::OsString::from(dir.as_os_str());
+        if let Some(existing) = &original_path
+            && !existing.is_empty()
+        {
+            path.push(":");
+            path.push(existing);
+        }
+        let _path_guard = PathGuard(original_path);
+        // SAFETY: BROWSER_TEST_LOCK serializes PATH overrides in these tests.
+        unsafe {
+            std::env::set_var("PATH", &path);
+        }
+
+        let url = "https://example.test/sign-in?state=path";
+        open_browser(url);
+
+        wait_for_marker(&dir.join("opened-url"), url);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_launch_failure_is_reported_as_error() {
+        let _guard = BROWSER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let missing =
+            std::env::temp_dir().join(format!("seuil-missing-xdg-open-{}", std::process::id()));
+        let url = "https://example.test/sign-in";
+        let error = spawn_browser(missing.to_str().unwrap(), url)
+            .expect_err("a missing xdg-open must fail to spawn");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+        let notice = browser_failure_notice(url, &error);
+        assert!(notice.contains(url));
+        let started = std::time::Instant::now();
+        open_browser_with(missing.to_str().unwrap(), url);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

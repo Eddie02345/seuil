@@ -16,7 +16,7 @@ use tracing::info;
 
 use crate::auth::Credentials;
 use crate::doctor::command_available;
-use crate::{config, Cli};
+use crate::{Cli, config};
 
 /// Systemd unit name, also the service name.
 const SERVICE: &str = "seuil.service";
@@ -52,6 +52,13 @@ fn bluez_dropin(bluetoothd: &str) -> String {
          ExecStart=\n\
          ExecStart={bluetoothd} -E\n"
     )
+}
+
+fn write_dropin(config_dir: &Path, dropin: &str) -> Result<PathBuf> {
+    let path = config_dir.join("bluetooth-override.conf");
+    write_atomic(&path, dropin.as_bytes(), 0o644)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
 }
 
 /// Reports whether `path` is a regular file with an execute bit set.
@@ -158,7 +165,7 @@ pub async fn run(cli: &Cli, reauth: bool, install_bluez_dropin: bool) -> Result<
     let phone = devices[phone_index].address.clone();
     let buds = devices[buds_index].address.clone();
 
-    let dir = config::config_dir();
+    let dir = config::try_config_dir()?;
     ensure_private_dir(&dir)?;
     let config_path = dir.join("config.toml");
     let text = format!(
@@ -272,19 +279,7 @@ async fn prompt_index(label: &str, suggested: Option<usize>, len: usize) -> Resu
 /// Writes the systemd user unit and enables it.
 fn install_service() -> Result<()> {
     let unit_path = unit_path()?;
-    if let Some(parent) = unit_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
-    }
-    write_atomic(&unit_path, unit_text().as_bytes(), 0o644)?;
-
-    let bin = home_dir()?.join(".local/bin/seuil");
-    if !bin.exists() {
-        println!(
-            "warning: {} is missing; run ./install.sh first",
-            bin.display()
-        );
-    }
+    write_unit_file(&unit_path)?;
 
     run_systemctl(&["--user", "daemon-reload"])?;
     run_systemctl(&["--user", "enable", SERVICE])?;
@@ -294,36 +289,78 @@ fn install_service() -> Result<()> {
     Ok(())
 }
 
-/// Path of the user unit.
-pub fn unit_path() -> Result<PathBuf> {
-    Ok(config::config_dir()
-        .parent()
-        .map(|base| base.join("systemd/user").join(SERVICE))
-        .unwrap_or_else(|| PathBuf::from(SERVICE)))
+fn write_unit_file(unit_path: &Path) -> Result<()> {
+    if let Some(parent) = unit_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    write_atomic(unit_path, unit_text()?.as_bytes(), 0o644)
 }
 
-/// Contents of the user unit.
+/// Path of the user unit.
+pub fn unit_path() -> Result<PathBuf> {
+    Ok(unit_path_for(&config::try_config_dir()?))
+}
+
+fn unit_path_for(config_dir: &Path) -> PathBuf {
+    config_dir
+        .parent()
+        .map(|base| base.join("systemd/user").join(SERVICE))
+        .unwrap_or_else(|| PathBuf::from(SERVICE))
+}
+
+/// Contents of the user unit for the executable running setup.
 ///
 /// [FR-003] User-scope ordering only: a user unit cannot depend on system units
 /// such as `bluetooth.target`, and `PartOf=graphical-session.target` would stop
 /// the daemon on a Gaming Mode to Desktop Mode switch.
 /// `WantedBy=default.target` starts it on a pure Gaming Mode boot.
-pub fn unit_text() -> String {
-    "[Unit]\n\
+/// [FR-030] ExecStart uses the resolved running executable, quoted as one
+/// systemd argument with quotes/backslashes escaped and `%` doubled.
+pub fn unit_text() -> Result<String> {
+    let executable = std::env::current_exe().context("locate the running seuil executable")?;
+    Ok(unit_text_for(&executable))
+}
+
+pub(crate) fn unit_text_for(executable: &Path) -> String {
+    let exec_start = systemd_quote_argument(&executable.to_string_lossy());
+    format!(
+        "[Unit]\n\
          Description=Seuil Samsung Continuity daemon (Galaxy Buds Auto Switch)\n\
          After=pipewire.service\n\
          Wants=pipewire.service\n\
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart=%h/.local/bin/seuil\n\
+         ExecStart={exec_start}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          Environment=RUST_LOG=info\n\
          ExecStartPre=-/usr/bin/bluetoothctl show\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n".to_string()
+         WantedBy=default.target\n"
+    )
+}
+
+/// Renders `argument` as one double-quoted systemd ExecStart argument.
+///
+/// [FR-030] Embedded `"` and `\` are escaped per systemd unit quoting rules,
+/// each `%` is doubled so no specifier expands, and each `$` is doubled so
+/// systemd does not substitute an environment variable.
+pub(crate) fn systemd_quote_argument(argument: &str) -> String {
+    let mut quoted = String::with_capacity(argument.len() + 2);
+    quoted.push('"');
+    for character in argument.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '%' => quoted.push_str("%%"),
+            '$' => quoted.push_str("$$"),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Prints the optional BlueZ drop-in and installs it only when asked. [FR-005]
@@ -348,15 +385,16 @@ fn print_bluez_dropin(install: bool) -> Result<()> {
         return Ok(());
     };
     let dropin = bluez_dropin(bluetoothd);
-    let path = config::config_dir().join("bluetooth-override.conf");
-    write_atomic(&path, dropin.as_bytes(), 0o644)
-        .with_context(|| format!("write {}", path.display()))?;
+    let path = write_dropin(&config::try_config_dir()?, &dropin)?;
 
     for line in dropin.lines() {
         println!("  {line}");
     }
     println!("\nInstall the drop-in with:");
-    println!("  sudo install -Dm644 {} {BLUEZ_DROPIN_PATH}", path.display());
+    println!(
+        "  sudo install -Dm644 {} {BLUEZ_DROPIN_PATH}",
+        path.display()
+    );
     println!("  sudo systemctl daemon-reload");
     println!("  sudo systemctl restart bluetooth");
     println!(
@@ -374,7 +412,10 @@ fn print_bluez_dropin(install: bool) -> Result<()> {
     }
 
     let mut command = Command::new("sudo");
-    command.args(["install", "-Dm644"]).arg(&path).arg(BLUEZ_DROPIN_PATH);
+    command
+        .args(["install", "-Dm644"])
+        .arg(&path)
+        .arg(BLUEZ_DROPIN_PATH);
     let status = command.status().context("run sudo install")?;
     if !status.success() {
         anyhow::bail!(
@@ -407,7 +448,10 @@ fn print_bluez_dropin(install: bool) -> Result<()> {
 /// Warns about optional tools that only degrade a feature. [FR-004]
 fn report_optional_tools() {
     for (tool, feature) in [
-        ("sdptool", "the phone SDP check is skipped (normal on SteamOS)"),
+        (
+            "sdptool",
+            "the phone SDP check is skipped (normal on SteamOS)",
+        ),
         ("pactl", "PipeWire stream activity detection is degraded"),
         ("playerctl", "MPRIS playback detection is degraded"),
     ] {
@@ -417,8 +461,20 @@ fn report_optional_tools() {
     }
 }
 
+fn reject_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!("refusing to use symlinked setup path {}", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Creates `dir` if needed and tightens it to owner-only. [FR-022]
 fn ensure_private_dir(dir: &Path) -> Result<()> {
+    reject_symlink(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         .with_context(|| format!("set permissions on {}", dir.display()))?;
@@ -428,6 +484,7 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// Writes `contents` to `path` through a same-directory temporary file and a
 /// rename, so a crash leaves the previous content intact. [FR-022]
 fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
+    reject_symlink(path)?;
     let parent = path
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
@@ -435,18 +492,17 @@ fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .with_context(|| format!("{} has no file name", path.display()))?;
-    let temp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let unique = hex::encode(crate::auth::crypto::random_bytes(8));
+    let temp = parent.join(format!(".{name}.{}.{unique}.tmp", std::process::id()));
+    reject_symlink(&temp)?;
 
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(mode)
             .open(&temp)
             .with_context(|| format!("create {}", temp.display()))?;
-        // Re-apply the mode: a stale temporary file from a crashed run may
-        // already exist with wider permissions.
         file.set_permissions(std::fs::Permissions::from_mode(mode))
             .with_context(|| format!("set permissions on {}", temp.display()))?;
         file.write_all(contents)
@@ -480,12 +536,6 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn home_dir() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME is not set")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,10 +559,169 @@ mod tests {
 
     #[test]
     fn unit_starts_the_rebranded_binary() {
-        let unit = unit_text();
-        assert!(unit.contains("ExecStart=%h/.local/bin/seuil"));
+        let unit = unit_text().unwrap();
+        assert!(unit.contains("ExecStart=\""));
         assert!(unit.contains("After=pipewire.service"));
         assert!(!unit.contains("bluetooth.target"));
         assert!(!unit.contains("graphical-session.target"));
+    }
+
+    #[test]
+    fn unit_exec_start_uses_the_running_executable() {
+        let executable = std::env::current_exe().unwrap();
+        let unit = unit_text().unwrap();
+        let expected = format!(
+            "ExecStart={}",
+            systemd_quote_argument(&executable.to_string_lossy())
+        );
+        assert!(unit.contains(&expected), "missing {expected} in:\n{unit}");
+    }
+
+    #[test]
+    fn unit_exec_start_supports_packaged_and_portable_paths() {
+        let packaged = unit_text_for(Path::new("/usr/bin/seuil"));
+        assert!(packaged.contains("ExecStart=\"/usr/bin/seuil\"\n"));
+
+        let portable = unit_text_for(Path::new("/home/deck/.local/bin/seuil"));
+        assert!(portable.contains("ExecStart=\"/home/deck/.local/bin/seuil\"\n"));
+    }
+
+    #[test]
+    fn unit_exec_start_quotes_spaces_as_one_argument() {
+        let unit = unit_text_for(Path::new("/home/deck/My Apps/seuil"));
+        assert!(unit.contains("ExecStart=\"/home/deck/My Apps/seuil\"\n"));
+    }
+
+    #[test]
+    fn unit_exec_start_escapes_quotes_and_backslashes() {
+        let unit = unit_text_for(Path::new(r#"/opt/My "Seuil"\bin/seuil"#));
+        assert!(
+            unit.contains("ExecStart=\"/opt/My \\\"Seuil\\\"\\\\bin/seuil\"\n"),
+            "unexpected unit:\n{unit}"
+        );
+    }
+
+    #[test]
+    fn unit_exec_start_doubles_percent_for_specifiers() {
+        let unit = unit_text_for(Path::new("/opt/%h/%u 100%/seuil"));
+        assert!(
+            unit.contains("ExecStart=\"/opt/%%h/%%u 100%%/seuil\"\n"),
+            "unexpected unit:\n{unit}"
+        );
+    }
+
+    #[test]
+    fn unit_exec_start_escapes_dollar_variable_expansion() {
+        let unit = unit_text_for(Path::new("/home/deck/$Apps/${USER}/seuil"));
+        assert!(
+            unit.contains("ExecStart=\"/home/deck/$$Apps/$${USER}/seuil\"\n"),
+            "unexpected unit:\n{unit}"
+        );
+    }
+
+    #[test]
+    fn write_atomic_rejects_symlinked_target() {
+        let dir = std::env::temp_dir().join(format!("seuil-setup-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"original").unwrap();
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(write_atomic(&link, b"changed", 0o600).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_writes_mode_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("seuil-setup-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.toml");
+
+        write_atomic(&target, b"contents", 0o600).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"contents");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_path_places_the_user_unit_under_the_config_root() {
+        let path = unit_path_for(Path::new("/home/deck/.config/seuil"));
+        assert_eq!(
+            path,
+            Path::new("/home/deck/.config/systemd/user/seuil.service")
+        );
+        if config::try_config_dir().is_ok() {
+            let path = unit_path().unwrap();
+            assert!(path.ends_with("systemd/user/seuil.service"));
+        }
+    }
+
+    #[test]
+    fn write_unit_file_creates_parent_directories_and_unit() {
+        let dir = std::env::temp_dir().join(format!("seuil-setup-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("systemd/user/seuil.service");
+
+        write_unit_file(&path).unwrap();
+
+        let unit = std::fs::read_to_string(&path).unwrap();
+        assert!(unit.contains("ExecStart=\""));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_dropin_writes_the_detected_bluetoothd_path() {
+        let dir = std::env::temp_dir().join(format!("seuil-setup-dropin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dropin = bluez_dropin("/usr/lib/bluetooth/bluetoothd");
+
+        let path = write_dropin(&dir, &dropin).unwrap();
+
+        assert_eq!(path, dir.join("bluetooth-override.conf"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), dropin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reject_symlink_accepts_regular_and_missing_paths_and_reports_errors() {
+        let dir = std::env::temp_dir().join(format!("seuil-setup-reject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let regular = dir.join("regular");
+        std::fs::write(&regular, b"ok").unwrap();
+
+        reject_symlink(&regular).unwrap();
+        reject_symlink(&dir.join("missing")).unwrap();
+        assert!(reject_symlink(&regular.join("child")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_private_dir_rejects_symlinks_and_sets_owner_only_mode() {
+        let dir = std::env::temp_dir().join(format!("seuil-setup-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(ensure_private_dir(&link).is_err());
+
+        let private = dir.join("private");
+        ensure_private_dir(&private).unwrap();
+        let mode = std::fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

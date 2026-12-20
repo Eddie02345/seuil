@@ -187,7 +187,41 @@ class McfFrame:
         return self.raw[9] if len(self.raw) > 9 else None
 
     @property
+    def peer_ns_wifi_associated(self) -> bool | None:
+        """Peer NS bit 2 (0x04) reports Wi-Fi association metadata."""
+        ns = self.ns
+        if ns is None:
+            return None
+        return bool(ns & 0x04)
+
+    @property
+    def ns_label(self) -> str:
+        """Peer NS is a network-status bitset, not earbud audio state."""
+        ns = self.ns
+        if ns is None:
+            return "unknown"
+        if ns & 0x04:
+            return f"0x{ns:02x} network-status (wifi-associated)"
+        return f"0x{ns:02x} network-status (no-wifi-association)"
+
+    @property
+    def peer_ap(self) -> int | None:
+        """Peer AP byte from the type 1 Ctx record (derived from Wi-Fi BSSID)."""
+        for tlv in self.tlvs:
+            if tlv.type == 1 and len(tlv.payload) >= 6:
+                return tlv.payload[5]
+        return None
+
+    @property
+    def peer_ap_label(self) -> str:
+        ap = self.peer_ap
+        if ap is None:
+            return "absent"
+        return f"0x{ap:02x} peer-access-point (from Wi-Fi BSSID)"
+
+    @property
     def audio_state(self) -> tuple[int, str]:
+        """Earbud-format NS audio state (0x48 streaming, 0x08 idle, else other)."""
         ns = self.ns
         if ns is None:
             return 2, "unknown"
@@ -260,6 +294,10 @@ def frame_to_details(frame: McfFrame) -> dict[str, Any]:
         "device_flags": frame.device_flags,
         "account": frame.account.hex(),
         "ns": frame.ns,
+        "ns_label": frame.ns_label,
+        "peer_ns_wifi_associated": frame.peer_ns_wifi_associated,
+        "peer_ap": frame.peer_ap,
+        "peer_ap_label": frame.peer_ap_label,
         "audio_state": state_number,
         "audio_label": state_label,
         "wearing": frame.wearing,
@@ -1076,7 +1114,8 @@ class Timeline:
             wear_label = "?" if wear is None else ("1" if wear else "0")
             summary = (
                 f"{address} MCF v{frame.version} sub=0x{frame.subtype:02x} "
-                f"audio={audio_label} wear={wear_label} tlvs={len(frame.tlvs)}"
+                f"ns={frame.ns_label} audio={audio_label} "
+                f"peer_ap={frame.peer_ap_label} wear={wear_label} tlvs={len(frame.tlvs)}"
             )
         self.add(
             timestamp,

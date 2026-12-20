@@ -1,0 +1,645 @@
+{
+  "project_name": "Seuil Open Issues Delta",
+  "version": "1.0",
+  "date": "2026-12-18",
+  "status": "draft",
+  "requirements": [
+    {
+      "id": "BR-006",
+      "type": "business",
+      "text": "To keep handoffs deterministic under concurrent local and phone events, the business must give one handoff coordinator authority over acquisition, release, and A2DP pull decisions, with CoC readiness verified before the Samsung handshake and observable ownership and route state.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": [],
+      "scenarios": []
+    },
+    {
+      "id": "BR-007",
+      "type": "business",
+      "text": "To make seuil reliable on Debian 13, PipeWire, and packaged installs, the business must parse pactl state output without locale dependence, hold stop transitions against bursty samples, prevent setup browser launches from hanging setup, and quote the running executable path safely in the systemd unit.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": [],
+      "scenarios": []
+    },
+    {
+      "id": "BR-008",
+      "type": "business",
+      "text": "To keep protocol behavior and user guidance accurate, the business must treat peer NS/AP bytes as network metadata, keep earbud-format NS audio-state parsing unchanged, expose explicit call-state observation for call policy, and document verified mappings plus known hardware-only checks.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": [],
+      "scenarios": []
+    },
+    {
+      "id": "UR-008",
+      "type": "user",
+      "text": "The desktop user shall have media activity detected correctly from Debian 13 PipeWire output, with bursty stop samples held for a configurable interval so handoffs do not flap.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": "Desktop user",
+      "traces_to": ["BR-007"],
+      "scenarios": []
+    },
+    {
+      "id": "UR-009",
+      "type": "user",
+      "text": "The packaged-install user shall be able to run setup from a packaged or portable executable path, including paths with spaces or systemd special characters, and receive a unit that launches that executable.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": "Packaged-install user and Steam Deck user",
+      "traces_to": ["BR-007"],
+      "scenarios": []
+    },
+    {
+      "id": "UR-010",
+      "type": "user",
+      "text": "The user shall experience deterministic handoffs when local playback and phone requests overlap, with one coordinator deciding acquisition, release, and A2DP pull, only the current pending exchange triggering a pull, and the daemon verifying CoC socket connectivity and negotiated security before starting the Samsung handshake.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": "User with concurrent phone activity",
+      "traces_to": ["BR-006"],
+      "scenarios": []
+    },
+    {
+      "id": "UR-011",
+      "type": "user",
+      "text": "The user shall have setup avoid hanging while opening the browser, doctor report coc-psm accurately while the daemon channel is active, and README troubleshooting explain Buds4 Pro dual addresses and turning off PC audio on the phone.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": "Desktop user and support reader",
+      "traces_to": ["BR-007", "BR-008"],
+      "scenarios": []
+    },
+    {
+      "id": "UR-012",
+      "type": "user",
+      "text": "The maintainer and user shall have peer NS/AP bytes treated as network metadata with the verified A54 mapping recorded in protocol notes, call policy driven by explicit call-state observation, and hardware-only checks listed as unverified checklist items.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": "Maintainer and support reader",
+      "traces_to": ["BR-008", "BR-006"],
+      "scenarios": []
+    },
+    {
+      "id": "FR-026",
+      "type": "functional",
+      "text": "The media monitor SHALL parse pactl sink-input state so an absent State: line defaults to running, a present explicit State is honored, Corked: yes is paused, and other explicit non-RUNNING states are inactive; it SHALL add a configurable stop_hold_ms defaulting to 800 ms applied only to stop transitions while keeping the 200 ms start window.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-008"],
+      "scenarios": [
+        {
+          "name": "Absent State line defaults to running",
+          "given": "a Debian 13 pactl list sink-inputs block with no State: line",
+          "when": "the media monitor parses the block",
+          "then": "the stream state is treated as running"
+        },
+        {
+          "name": "Explicit State honored",
+          "given": "a sink-input block with State: SUSPENDED or another explicit non-RUNNING state",
+          "when": "the monitor parses the block",
+          "then": "the stream is inactive"
+        },
+        {
+          "name": "Corked is paused",
+          "given": "a sink-input block with Corked: yes",
+          "when": "the monitor parses the block",
+          "then": "the stream is paused and does not count as active media"
+        },
+        {
+          "name": "Bursty stop held for stop_hold_ms",
+          "given": "active media and stop_hold_ms at its 800 ms default",
+          "when": "a stop sample arrives and activity resumes before the hold expires",
+          "then": "no stop edge is emitted AND when activity stays stopped past the hold, one stop edge is emitted"
+        },
+        {
+          "name": "Start window unchanged",
+          "given": "an idle media state",
+          "when": "a stream becomes RUNNING with peak above -60 dBFS across the 200 ms window",
+          "then": "the start edge fires under the baseline 200 ms window"
+        },
+        {
+          "name": "stop_hold_ms configurable",
+          "given": "config.toml sets a different stop_hold_ms",
+          "when": "a stop transition occurs",
+          "then": "the configured hold is used"
+        }
+      ]
+    },
+    {
+      "id": "FR-027",
+      "type": "functional",
+      "text": "Setup SHALL spawn xdg-open detached and SHALL NOT wait for its exit before continuing.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-011"],
+      "scenarios": [
+        {
+          "name": "Slow or hung browser does not block setup",
+          "given": "xdg-open spawns a browser that stays open or hangs",
+          "when": "setup launches the browser for sign-in",
+          "then": "setup continues and prints its next instruction without waiting for the browser to exit"
+        },
+        {
+          "name": "Spawn failure surfaced",
+          "given": "xdg-open cannot be spawned",
+          "when": "setup attempts the launch",
+          "then": "setup reports the launch failure with the URL the user can open manually and continues"
+        }
+      ]
+    },
+    {
+      "id": "FR-028",
+      "type": "functional",
+      "text": "The README Troubleshooting section SHALL document Galaxy Buds4 Pro separate LE and Classic addresses and turning off audio for the PC on the phone.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-011"],
+      "scenarios": [
+        {
+          "name": "Buds4 Pro dual addresses documented",
+          "given": "the README Troubleshooting section",
+          "when": "a user with Galaxy Buds4 Pro reads it",
+          "then": "it explains that the Buds expose separate LE and Classic addresses and how each is used"
+        },
+        {
+          "name": "Phone audio note documented",
+          "given": "the README Troubleshooting section",
+          "when": "a user sees the phone keep taking audio",
+          "then": "it explains turning off audio for the PC on the phone"
+        }
+      ]
+    },
+    {
+      "id": "FR-029",
+      "type": "functional",
+      "text": "Doctor SHALL report the coc-psm check as pass with an active-channel note when the PSM is observed and the daemon channel is active, SHALL skip the second connect probe in that case, and SHALL fail only when no active channel exists and the connect probe fails.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-011"],
+      "scenarios": [
+        {
+          "name": "Observed PSM with active daemon channel",
+          "given": "the PSM is observed and the daemon reports its channel active",
+          "when": "the user runs seuil doctor",
+          "then": "the coc-psm line reports pass with a note that the daemon channel is active AND doctor does not open a second connect probe AND the exit code is 0 when no blocking check fails"
+        },
+        {
+          "name": "No active channel and connect succeeds",
+          "given": "no daemon channel is active and the PSM connect probe succeeds",
+          "when": "the user runs seuil doctor",
+          "then": "the coc-psm line reports pass"
+        },
+        {
+          "name": "No active channel and connect fails",
+          "given": "no daemon channel is active and the observed PSM connect probe fails",
+          "when": "the user runs seuil doctor",
+          "then": "the coc-psm line reports a blocking failure naming the connect failure AND the exit code is 1"
+        }
+      ]
+    },
+    {
+      "id": "FR-030",
+      "type": "functional",
+      "text": "Setup SHALL write the running executable path into the user unit ExecStart, supporting packaged /usr/bin/seuil and portable ~/.local/bin/seuil, and SHALL render the path as one systemd-quoted argument with embedded quotes and backslashes escaped and percent doubled.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-009"],
+      "scenarios": [
+        {
+          "name": "Portable executable path",
+          "given": "setup runs from ~/.local/bin/seuil",
+          "when": "setup writes the user unit",
+          "then": "ExecStart uses the ~/.local/bin/seuil path AND ~/.local/bin remains the documented default install path"
+        },
+        {
+          "name": "Packaged executable path",
+          "given": "setup runs from /usr/bin/seuil installed by a package",
+          "when": "setup writes the user unit",
+          "then": "ExecStart uses /usr/bin/seuil"
+        },
+        {
+          "name": "Path with spaces",
+          "given": "the running executable path contains spaces",
+          "when": "setup writes ExecStart",
+          "then": "the path is systemd-quoted as one argument and the unit starts that executable"
+        },
+        {
+          "name": "Quotes and backslashes escaped",
+          "given": "the running executable path contains embedded double quotes or backslashes",
+          "when": "setup writes ExecStart",
+          "then": "those characters are escaped per systemd unit quoting rules"
+        },
+        {
+          "name": "Percent doubled for specifier safety",
+          "given": "the running executable path contains %",
+          "when": "setup writes ExecStart",
+          "then": "each % is written as %% so systemd does not expand a specifier"
+        }
+      ]
+    },
+    {
+      "id": "FR-031",
+      "type": "functional",
+      "text": "The daemon SHALL give one handoff coordinator authority over transfer decisions: watchers SHALL deliver observations, the advertiser SHALL render the latest desired state, transport tasks SHALL report results, and the coordinator alone SHALL decide transfers.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-010"],
+      "scenarios": [
+        {
+          "name": "Watcher observation routed to coordinator",
+          "given": "a media or connection watcher observes a state change",
+          "when": "it reports the observation",
+          "then": "the observation goes to the coordinator and the watcher does not initiate a transfer itself"
+        },
+        {
+          "name": "Advertiser renders desired state",
+          "given": "the coordinator changes the desired advertising state",
+          "when": "the advertiser applies the latest state",
+          "then": "the advertised state matches the coordinator's desired state"
+        },
+        {
+          "name": "Transport task reports result",
+          "given": "a transport task completes a request or fails",
+          "when": "it reports the result",
+          "then": "only the coordinator decides the next transfer step"
+        },
+        {
+          "name": "Competing inputs do not race",
+          "given": "overlapping local playback and phone request inputs",
+          "when": "both arrive close together",
+          "then": "the coordinator serializes the decisions and no watcher or transport task issues a competing transfer decision"
+        }
+      ]
+    },
+    {
+      "id": "FR-032",
+      "type": "functional",
+      "text": "The handoff coordinator SHALL skip acquisition while Linux holds the Buds audio profile and SHALL allow acquisition on a residual generic BlueZ connection, remaining compatible with the BR/EDR bearer ownership direction.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-010"],
+      "scenarios": [
+        {
+          "name": "Skip acquisition while Linux holds audio profile",
+          "given": "Linux owns the Buds A2DP or HFP audio profile",
+          "when": "an acquisition trigger fires",
+          "then": "the coordinator skips acquisition and records the skip reason"
+        },
+        {
+          "name": "Allow acquisition on residual generic connection",
+          "given": "a residual generic BlueZ connection exists without Linux holding the Buds audio profile",
+          "when": "an acquisition trigger fires",
+          "then": "the coordinator allows acquisition"
+        },
+        {
+          "name": "BR/EDR bearer ownership direction preserved",
+          "given": "BR/EDR bearer ownership is tracked by the handoff path",
+          "when": "acquisition or release runs",
+          "then": "ownership direction remains consistent with the existing BR/EDR bearer model"
+        }
+      ]
+    },
+    {
+      "id": "FR-033",
+      "type": "functional",
+      "text": "Only the current pending handoff exchange SHALL trigger an A2DP pull; delayed replies, rejection, reconnect, and overlapping local playback and phone requests SHALL be handled without a stale or rejected exchange pulling A2DP.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-010"],
+      "scenarios": [
+        {
+          "name": "Delayed reply for current exchange",
+          "given": "a pending exchange is current and its reply is delayed",
+          "when": "the successful reply arrives",
+          "then": "the exchange triggers the A2DP pull once"
+        },
+        {
+          "name": "Rejected reply",
+          "given": "a pending exchange receives a rejection",
+          "when": "the coordinator processes the rejection",
+          "then": "no A2DP pull occurs and the pending exchange is cleared"
+        },
+        {
+          "name": "Reconnect invalidates old exchange",
+          "given": "a pending exchange exists and the phone channel reconnects",
+          "when": "the old exchange's reply arrives after reconnect",
+          "then": "the old reply is ignored and only a current exchange can trigger an A2DP pull"
+        },
+        {
+          "name": "Overlapping local playback and phone request",
+          "given": "local playback starts while a phone request is pending",
+          "when": "the events overlap",
+          "then": "the coordinator keeps one current pending exchange, applies policy, and no duplicate A2DP pull occurs"
+        }
+      ]
+    },
+    {
+      "id": "FR-034",
+      "type": "functional",
+      "text": "The handoff coordinator SHALL preserve 10 s dwell, call handling, and verified pause plus profile teardown before a release reply to the phone.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-010"],
+      "scenarios": [
+        {
+          "name": "Dwell suppresses rapid transfer",
+          "given": "a handoff request was sent less than 10 s ago",
+          "when": "a new trigger reaches the coordinator",
+          "then": "the request is suppressed and logged as dwell-blocked"
+        },
+        {
+          "name": "Call handling preserved",
+          "given": "an active HFP call",
+          "when": "local media triggers",
+          "then": "media-reason handoff stays blocked and call-reason switching remains allowed"
+        },
+        {
+          "name": "Release reply after teardown",
+          "given": "a release request with media playing and audio profiles up",
+          "when": "the coordinator answers the phone",
+          "then": "pause success is verified and profile teardown completes or its failure is reported before the release reply"
+        }
+      ]
+    },
+    {
+      "id": "FR-035",
+      "type": "functional",
+      "text": "Peer device context SHALL treat NS as a network-status bitset whose bit 2 indicates Wi-Fi association and SHALL derive AP from the Wi-Fi BSSID for Continuity access-point comparison; peer NS/AP SHALL remain network metadata, earbud-format NS audio-state parsing SHALL stay unchanged, and protocol notes SHALL record the verified A54 mapping.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-012"],
+      "scenarios": [
+        {
+          "name": "Peer NS bit 2 reports Wi-Fi association",
+          "given": "a peer device context advertisement from the verified Galaxy A54 peer",
+          "when": "the parser evaluates peer NS",
+          "then": "bit 2 (0x04) indicates Wi-Fi association and NS is exposed as network metadata"
+        },
+        {
+          "name": "Peer AP derives from Wi-Fi BSSID",
+          "given": "peer context carrying Wi-Fi BSSID information",
+          "when": "the parser derives the AP byte",
+          "then": "the AP byte comes from the Wi-Fi BSSID and is used for Continuity access-point comparison"
+        },
+        {
+          "name": "Peer NS/AP not treated as audio state",
+          "given": "a peer advertisement with peer NS and AP bytes",
+          "when": "audio state is evaluated",
+          "then": "peer NS/AP do not change audio-state parsing or handoff audio state"
+        },
+        {
+          "name": "Earbud NS parsing unchanged",
+          "given": "an earbud-format advertisement with NS 0x48, 0x08, or 0x00",
+          "when": "the parser runs",
+          "then": "the earbud audio-state results stay Streaming, Idle, and Disconnected as before"
+        },
+        {
+          "name": "Verified mapping recorded",
+          "given": "the protocol notes",
+          "when": "a contributor reads the peer NS/AP section",
+          "then": "the verified A54 mapping records NS bit 2 as Wi-Fi association and AP derivation from the Wi-Fi BSSID"
+        }
+      ]
+    },
+    {
+      "id": "FR-036",
+      "type": "functional",
+      "text": "Call policy SHALL consume an explicit call-state observation rather than inferring call state from peer NS or audio-state bytes.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-012"],
+      "scenarios": [
+        {
+          "name": "Explicit active call state",
+          "given": "the explicit call-state observation reports an active call",
+          "when": "local media triggers",
+          "then": "media-reason handoff is blocked"
+        },
+        {
+          "name": "Explicit inactive call state",
+          "given": "the explicit call-state observation reports no active call",
+          "when": "local media triggers",
+          "then": "media-reason handoff may proceed under the other handoff policies"
+        },
+        {
+          "name": "Peer metadata does not drive call policy",
+          "given": "peer NS or audio-state bytes change without an explicit call-state observation",
+          "when": "call policy evaluates",
+          "then": "the call decision is unchanged from the explicit call-state observation"
+        }
+      ]
+    },
+    {
+      "id": "FR-037",
+      "type": "functional",
+      "text": "The daemon SHALL verify CoC socket connectivity and negotiated security before starting the Samsung handshake and SHALL not start the handshake when either check fails.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-010"],
+      "scenarios": [
+        {
+          "name": "Ready channel starts handshake",
+          "given": "a CoC socket that is connected and has negotiated security",
+          "when": "the daemon is ready to begin the Samsung handshake",
+          "then": "the handshake starts"
+        },
+        {
+          "name": "Socket not connected",
+          "given": "a CoC socket that is not connected",
+          "when": "the readiness check runs",
+          "then": "the daemon does not start the Samsung handshake and logs the connectivity failure"
+        },
+        {
+          "name": "Negotiated security missing",
+          "given": "a CoC socket that is connected but has no negotiated security",
+          "when": "the readiness check runs",
+          "then": "the daemon does not start the Samsung handshake and logs the security failure"
+        }
+      ]
+    },
+    {
+      "id": "FR-038",
+      "type": "functional",
+      "text": "Every pactl invocation SHALL force LC_ALL=C so parsing does not depend on the user locale.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-008"],
+      "scenarios": [
+        {
+          "name": "Non-C user locale",
+          "given": "the user environment has a non-C locale",
+          "when": "the media monitor invokes pactl",
+          "then": "the subprocess runs with LC_ALL=C and parses the C-locale output"
+        }
+      ]
+    },
+    {
+      "id": "FR-039",
+      "type": "functional",
+      "text": "The daemon SHALL emit instrumentation for Buds profile ownership and audio route readiness, observable in logs or diagnostics without exposing credentials.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-012"],
+      "scenarios": [
+        {
+          "name": "Profile ownership change observed",
+          "given": "Linux acquires or releases the Buds audio profile",
+          "when": "ownership changes",
+          "then": "an observable record states the new owner and reason"
+        },
+        {
+          "name": "Route readiness change observed",
+          "given": "the audio route transitions between ready and not ready",
+          "when": "the transition occurs",
+          "then": "an observable record states the readiness state"
+        },
+        {
+          "name": "No credential exposure",
+          "given": "instrumentation logs run",
+          "when": "the output is inspected",
+          "then": "no account key, token, or certificate appears"
+        }
+      ]
+    },
+    {
+      "id": "FR-040",
+      "type": "functional",
+      "text": "Documentation SHALL list physical both-direction transfer, call-priority, and latency checks as explicit unverified hardware checklist items and SHALL NOT report them passed before they run on hardware.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-012"],
+      "scenarios": [
+        {
+          "name": "Checklist covers three physical checks",
+          "given": "the verification documentation",
+          "when": "the reader inspects the hardware checklist",
+          "then": "physical both-direction transfer, call-priority, and latency checks appear as explicit items marked unverified"
+        },
+        {
+          "name": "Hardware item not marked passed without hardware",
+          "given": "no physical hardware run has occurred",
+          "when": "a status report is produced",
+          "then": "those checklist items stay marked unverified and are not reported passed"
+        }
+      ]
+    },
+    {
+      "id": "FR-041",
+      "type": "functional",
+      "text": "The issue-set deliverables SHALL include a new handoff coordinator specification and a numbered decision record under docs/decisions/ that define coordinator authority and the pending-exchange lifecycle.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-010"],
+      "scenarios": [
+        {
+          "name": "Coordinator specification defines both contracts",
+          "given": "the issue-set changes land",
+          "when": "a contributor opens the new handoff coordinator specification",
+          "then": "it defines that one coordinator owns transfer decisions and that only the current pending exchange can trigger an A2DP pull AND it describes the pending-exchange lifecycle for delayed replies, rejection, and reconnect"
+        },
+        {
+          "name": "Decision record defines both contracts",
+          "given": "the issue-set changes land",
+          "when": "a contributor opens the numbered decision record under docs/decisions/",
+          "then": "it records the coordinator authority and pending-exchange lifecycle choices with their rationale"
+        },
+        {
+          "name": "Missing artifact fails acceptance",
+          "given": "the new handoff coordinator specification or the numbered decision record is absent or does not define both coordinator authority and the pending-exchange lifecycle",
+          "when": "the deliverables are checked",
+          "then": "FR-041 fails acceptance naming the missing or incomplete artifact"
+        }
+      ]
+    },
+    {
+      "id": "NFR-008",
+      "type": "nonfunctional",
+      "text": "Baseline NFR-001 SHALL apply to start transitions: the media monitor SHALL settle an idle-to-active change within 1 s of the underlying stream change at default settings; stop transitions SHALL settle no later than stop_hold_ms (default 800 ms) plus one poll interval after the underlying stop at default settings.",
+      "priority": "must",
+      "category": "performance",
+      "stakeholder": null,
+      "traces_to": ["FR-026", "FR-016"],
+      "scenarios": []
+    },
+    {
+      "id": "NFR-009",
+      "type": "nonfunctional",
+      "text": "The daemon SHALL support BlueZ 5.83 or newer as its minimum runtime version.",
+      "priority": "must",
+      "category": "compatibility",
+      "stakeholder": null,
+      "traces_to": ["UR-012"],
+      "scenarios": []
+    },
+    {
+      "id": "NFR-010",
+      "type": "nonfunctional",
+      "text": "Profile ownership and route readiness instrumentation SHALL be bounded, human-readable, and credential-free.",
+      "priority": "must",
+      "category": "observability",
+      "stakeholder": null,
+      "traces_to": ["FR-039"],
+      "scenarios": []
+    }
+  ],
+  "traceability": [
+    { "requirement_id": "FR-026", "traces_to": ["UR-008", "BR-007"], "verified_by": "PipeWire state mapping and stop-hold tests" },
+    { "requirement_id": "FR-027", "traces_to": ["UR-011", "BR-007"], "verified_by": "setup detached-spawn test" },
+    { "requirement_id": "FR-028", "traces_to": ["UR-011", "BR-008"], "verified_by": "README Troubleshooting review" },
+    { "requirement_id": "FR-029", "traces_to": ["UR-011", "BR-007", "BR-003"], "verified_by": "doctor coc-psm tests" },
+    { "requirement_id": "FR-030", "traces_to": ["UR-009", "BR-007"], "verified_by": "setup unit quoting and packaged-path tests" },
+    { "requirement_id": "FR-031", "traces_to": ["UR-010", "BR-006"], "verified_by": "handoff coordinator authority tests" },
+    { "requirement_id": "FR-032", "traces_to": ["UR-010", "BR-006"], "verified_by": "acquisition gating tests" },
+    { "requirement_id": "FR-033", "traces_to": ["UR-010", "BR-006"], "verified_by": "pending exchange lifecycle tests" },
+    { "requirement_id": "FR-034", "traces_to": ["UR-010", "BR-006"], "verified_by": "handoff policy regression tests" },
+    { "requirement_id": "FR-035", "traces_to": ["UR-012", "BR-008"], "verified_by": "peer NS/AP parsing tests plus protocol notes review" },
+    { "requirement_id": "FR-036", "traces_to": ["UR-012", "BR-008"], "verified_by": "call-policy tests driven by explicit call state" },
+    { "requirement_id": "FR-037", "traces_to": ["UR-010", "BR-006"], "verified_by": "CoC readiness tests" },
+    { "requirement_id": "FR-038", "traces_to": ["UR-008", "BR-007"], "verified_by": "pactl locale test" },
+    { "requirement_id": "FR-039", "traces_to": ["UR-012", "BR-006"], "verified_by": "instrumentation review and credential-output test" },
+    { "requirement_id": "FR-040", "traces_to": ["UR-012", "BR-006"], "verified_by": "hardware checklist review" },
+    { "requirement_id": "FR-041", "traces_to": ["UR-010", "BR-006"], "verified_by": "artifact review of the new coordinator specification and numbered decision record" },
+    { "requirement_id": "NFR-008", "traces_to": ["FR-026", "FR-016", "BR-007"], "verified_by": "latency test covering start, hold, and poll interval" },
+    { "requirement_id": "NFR-009", "traces_to": ["UR-012", "BR-008"], "verified_by": "dependency table review" },
+    { "requirement_id": "NFR-010", "traces_to": ["FR-039", "BR-006"], "verified_by": "instrumentation review" }
+  ],
+  "notes": [
+    "Peer NS/AP network-metadata semantics supersede DECISIONS.md:12 for peer context only; earbud-format NS audio-state parsing is unchanged.",
+    "stop_hold_ms defaults to 800 ms and replaces the earlier fork behavior of 600 ms."
+  ],
+  "baseline_amendments": [
+    { "requirement_id": "BRD constraint: install layout", "amendment": "~/.local/bin stays the documented portable default; setup uses the running executable path in unit ExecStart, supporting packaged paths such as /usr/bin/seuil." },
+    { "requirement_id": "UR-001", "amendment": "Adds packaged-path support while retaining ~/.local/bin as the documented default." },
+    { "requirement_id": "FR-001", "amendment": "Doctor coc-psm passes with an active-channel note when PSM is observed and the daemon channel is active; connect-failure scenario applies only when no active channel exists." },
+    { "requirement_id": "FR-016", "amendment": "Adds pactl State parsing rules and configurable stop_hold_ms default 800 ms for stop transitions only." },
+    { "requirement_id": "NFR-001", "amendment": "Scoped to start transitions; stop transitions measured including stop_hold_ms and poll interval." },
+    { "requirement_id": "NFR-006", "amendment": "Adds packaged-path support through the running executable while keeping ~/.local/bin as the documented default." }
+  ],
+  "out_of_scope": [
+    { "item": "Executing physical both-direction transfer, call-priority, and latency checks", "reason": "Hardware-only checks remain explicit unverified checklist items", "deferred_to": "hardware verification run" },
+    { "item": "Phone-side protocol behavior", "reason": "Samsung's protocol is fixed; only the Linux peer adapts", "deferred_to": "never" },
+    { "item": "Full protocol-spec overhaul", "reason": "Settled scope records only the verified A54 NS/AP mapping and affected notes", "deferred_to": "separate documentation pass" }
+  ],
+  "open_questions": []
+}

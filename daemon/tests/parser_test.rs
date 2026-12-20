@@ -6,6 +6,8 @@
 //! - FR-011: advertisement checksum verification against the account fingerprint
 //! - FR-012: malformed address strings and crypto-size failures are errors
 //! - FR-013/NFR-003: malformed L2CAP CoC command frames never panic
+//! - FR-035: peer NS/AP are network metadata only; earbud NS audio parsing is
+//!   unchanged
 //!
 //! Reached through the crate-include mechanism sanctioned by the task plan.
 
@@ -48,9 +50,15 @@ fn bound_keys() -> BleKeyDerivation {
 }
 
 /// Builds the account-bound advertisement used by the record-walk tests.
-fn built_adv(state: AudioState) -> Vec<u8> {
+///
+/// Device kind 4 selects the earbud format (`DeviceType::Buds`), where NS
+/// remains the audio-state anchor. Peer/phone advertisements use
+/// [`built_peer_adv`] instead.
+const DEVICE_KIND_BUDS: u8 = 4;
+
+fn built_adv_for_kind(kind: u8, state: AudioState) -> Vec<u8> {
     ble::build_mcf_advertisement_with_account(
-        ble::DEVICE_KIND_PHONE,
+        kind,
         state,
         &bound_keys(),
         [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
@@ -59,9 +67,36 @@ fn built_adv(state: AudioState) -> Vec<u8> {
     )
 }
 
+fn built_adv(state: AudioState) -> Vec<u8> {
+    built_adv_for_kind(DEVICE_KIND_BUDS, state)
+}
+
+fn built_peer_adv(state: AudioState) -> Vec<u8> {
+    built_adv_for_kind(ble::DEVICE_KIND_PHONE, state)
+}
+
+/// Raw peer-context fixture: phone device kind, NS at offset 7, optional AP
+/// byte at offset 9. Peer NS/AP are network metadata, not audio state.
+fn peer_payload(ns: u8, ap: u8) -> [u8; 11] {
+    [
+        0x02,
+        0x18,
+        0x00,
+        0x01,
+        ble::DEVICE_KIND_PHONE,
+        100,
+        0x07,
+        ns,
+        0x00,
+        ap,
+        0x00,
+    ]
+}
+
 // [FR-008 | spec-transport-lifecycle-hardening | FR-NFR 2.8 Scenario "Offset-3
 // reading accepted"] Valid: the primary reading decodes the settled fixture to
-// context CoC 0x0080, DS 0x07, NS 0x48, F 0x00 and audio state Streaming.
+// context CoC 0x0080, DS 0x07, NS 0x48, F 0x00. [FR-035] Because the fixture is
+// not earbud format, its NS/AP bytes do not derive an audio state.
 #[test]
 fn offset3_reading_decodes_the_settled_fixture() {
     let parsed = parse_mcf_manufacturer_data(&OFFSET3_PAYLOAD, &unbound_keys())
@@ -71,7 +106,9 @@ fn offset3_reading_decodes_the_settled_fixture() {
     assert_eq!(context.device_state, 0x07);
     assert_eq!(context.notification_state, 0x48);
     assert_eq!(context.features, 0x00);
-    assert_eq!(parsed.audio_state, AudioState::Streaming);
+    // [FR-035] The fixture is not earbud format, so NS/AP bytes do not derive
+    // an audio state; the context itself still decodes.
+    assert_eq!(parsed.audio_state, AudioState::Disconnected);
 }
 
 // [FR-008 | FR-NFR 2.8 Scenario "Offset-2 reading accepted"] Boundary: the
@@ -86,7 +123,8 @@ fn offset2_reading_decodes_to_the_same_context() {
     assert_eq!(context.device_state, 0x07);
     assert_eq!(context.notification_state, 0x48);
     assert_eq!(context.features, 0x00);
-    assert_eq!(parsed.audio_state, AudioState::Streaming);
+    // [FR-035] Non-earbud context gates audio-state derivation to earbud format.
+    assert_eq!(parsed.audio_state, AudioState::Disconnected);
 }
 
 // [FR-008 | FR-NFR 2.8 Scenario "Recoverable malformed record skipped"]
@@ -132,40 +170,148 @@ fn garbage_payload_is_rejected_without_panicking() {
     }
 }
 
+// [FR-035 | UR-012 | BR-008 | spec-open-issues-fixes Requirement "Peer NS/AP
+// network metadata mapping" Scenario "Peer NS/AP not treated as audio state"]
 // [FR-008 | FR-NFR 2.8 Scenario "Account-bound audio-state anchor"] Boundary:
-// the record-local notification anchor maps 0x48 to Streaming, 0x08 to Idle,
-// 0x00 to Disconnected, and the type 1 record yields PSM 0x0080.
+// an account-bound phone/peer context exposes NS as peer network metadata
+// and must not map 0x48/0x08 to Streaming/Idle audio state; the type 1 record
+// still yields PSM 0x0080.
 #[test]
-fn account_bound_anchor_maps_the_three_audio_states() {
-    for (state, expected) in [
-        (AudioState::Streaming, AudioState::Streaming),
-        (AudioState::Idle, AudioState::Idle),
-        (AudioState::Disconnected, AudioState::Disconnected),
+fn account_bound_peer_ns_is_network_metadata_not_audio_state() {
+    for (state, expected_ns) in [
+        (AudioState::Streaming, 0x48u8),
+        (AudioState::Idle, 0x08),
+        (AudioState::Disconnected, 0x00),
     ] {
-        let parsed = parse_mcf_manufacturer_data(&built_adv(state), &bound_keys())
-            .expect("the account-bound advertisement must parse");
-        assert_eq!(parsed.audio_state, expected);
+        let parsed = parse_mcf_manufacturer_data(&built_peer_adv(state), &bound_keys())
+            .expect("the account-bound peer advertisement must parse");
+        assert_eq!(
+            parsed.device_type,
+            DeviceType::Phone,
+            "the peer fixture must stay a phone/peer advertisement"
+        );
+        assert_eq!(
+            parsed.audio_state,
+            AudioState::Disconnected,
+            "peer NS 0x{expected_ns:02x} must not produce Streaming/Idle audio state"
+        );
         assert_eq!(parsed.coc_psm, Some(0x0080), "the type 1 record must yield PSM 0x0080");
-        assert_eq!(parsed.device_type, DeviceType::Phone);
+        let peer = parsed
+            .peer_network
+            .expect("peer context must expose NS/AP network metadata");
+        assert_eq!(peer.network_status, expected_ns);
+        assert_eq!(peer.wifi_associated(), expected_ns & 0x04 != 0);
     }
 }
 
-// [FR-008 | FR-NFR 2.8 Scenario "Fallback audio-state anchor"] Boundary: on an
-// unbound advertisement the manufacturer-data byte 9 anchors the audio state
-// (0x48 Streaming, 0x08 Idle, 0x18 Disconnected).
+// [FR-035 | UR-012 | BR-008 | spec-open-issues-fixes Requirement "Peer NS/AP
+// network metadata mapping" Scenario "Earbud NS parsing unchanged"]
+// GIVEN an earbud-format advertisement with NS 0x48, 0x08, or 0x00, WHEN the
+// parser runs, THEN the earbud audio-state results stay Streaming, Idle, and
+// Disconnected and no peer network metadata is exposed.
 #[test]
-fn fallback_anchor_on_byte9_maps_the_three_audio_states() {
-    for (byte9, expected) in [(0x48u8, AudioState::Streaming), (0x08, AudioState::Idle), (0x18, AudioState::Disconnected)] {
-        let mut data = OFFSET3_PAYLOAD;
-        data[9] = byte9;
-        let parsed = parse_mcf_manufacturer_data(&data, &unbound_keys());
-        if let Some(parsed) = parsed {
+fn earbud_ns_audio_parsing_is_unchanged() {
+    for (ns, expected) in [
+        (0x48u8, AudioState::Streaming),
+        (0x08, AudioState::Idle),
+        (0x00, AudioState::Disconnected),
+    ] {
+        let payload = [
+            0x02,
+            0x18,
+            0x00,
+            0x01,
+            DEVICE_KIND_BUDS,
+            100,
+            0x07,
+            ns,
+            0x00,
+            ns,
+            0x00,
+        ];
+        let parsed = parse_mcf_manufacturer_data(&payload, &unbound_keys())
+            .expect("the earbud-format fixture must parse");
+        assert_eq!(parsed.device_type, DeviceType::Buds);
+        assert_eq!(
+            parsed.audio_state, expected,
+            "earbud NS 0x{ns:02x} must keep its audio-state meaning"
+        );
+        assert!(
+            parsed.peer_network.is_none(),
+            "earbud context must not expose peer network metadata"
+        );
+    }
+
+    for state in [
+        AudioState::Streaming,
+        AudioState::Idle,
+        AudioState::Disconnected,
+    ] {
+        let parsed = parse_mcf_manufacturer_data(&built_adv(state), &bound_keys())
+            .expect("the account-bound earbud advertisement must parse");
+        assert_eq!(parsed.device_type, DeviceType::Buds);
+        assert_eq!(parsed.audio_state, state);
+        assert!(parsed.peer_network.is_none());
+    }
+}
+
+// [FR-035 | UR-012 | BR-008 | spec-open-issues-fixes Requirement "Peer NS/AP
+// network metadata mapping" Scenario "Peer NS/AP not treated as audio state"]
+// Invalid/negative values: peer NS values including bit 2 (0x04) and peer AP
+// bytes that previously mapped to Streaming (0x48) or Idle (0x08) never
+// produce audio state, while being exposed as network metadata.
+#[test]
+fn peer_ns_and_ap_values_do_not_produce_audio_state() {
+    for ns in [0x04u8, 0x48, 0x08] {
+        for ap in [0x48u8, 0x08] {
+            let parsed = parse_mcf_manufacturer_data(&peer_payload(ns, ap), &unbound_keys())
+                .expect("the peer fixture must parse");
+            assert_eq!(parsed.device_type, DeviceType::Phone);
             assert_eq!(
-                parsed.audio_state, expected,
-                "byte 9 = 0x{byte9:02x} must parse {expected:?}"
+                parsed.audio_state,
+                AudioState::Disconnected,
+                "peer NS 0x{ns:02x} with AP 0x{ap:02x} must not derive Streaming/Idle audio state"
             );
+            let peer = parsed
+                .peer_network
+                .expect("peer context must expose network metadata");
+            assert_eq!(peer.network_status, ns);
+            assert_eq!(
+                peer.wifi_associated(),
+                ns & 0x04 != 0,
+                "peer NS bit 2 (0x04) must report Wi-Fi association"
+            );
+            if ns & 0x04 != 0 {
+                assert_eq!(
+                    peer.access_point,
+                    Some(ap),
+                    "the optional AP byte must stay peer network metadata"
+                );
+            }
         }
     }
+}
+
+// [FR-035 | UR-012 | BR-008 | spec-open-issues-fixes Requirement "Peer NS/AP
+// network metadata mapping" Scenario "Peer AP derives from Wi-Fi BSSID"]
+// GIVEN peer context carrying a Wi-Fi BSSID, WHEN the parser derives the AP
+// byte, THEN it comes from the BSSID and stays network metadata, not audio.
+#[test]
+fn peer_ap_derives_from_bssid_and_stays_network_metadata() {
+    let bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0E];
+    let parsed = ble::parse_mcf_manufacturer_data_with_bssid(
+        &peer_payload(0x04, 0x5A),
+        &unbound_keys(),
+        Some(&bssid),
+    )
+    .expect("the peer payload with a BSSID must parse");
+    let expected_ap = protocol::derive_peer_ap_from_bssid(&bssid);
+    let peer = parsed
+        .peer_network
+        .expect("peer context must expose network metadata");
+    assert_eq!(peer.access_point, Some(expected_ap));
+    assert!(peer.matches_bssid(&bssid));
+    assert_eq!(parsed.audio_state, AudioState::Disconnected);
 }
 
 // [NFR-003 | FR-NFR 3.3] The malformed-frame set must return without panicking:

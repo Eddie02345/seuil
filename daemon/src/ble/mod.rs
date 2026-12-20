@@ -4,6 +4,11 @@ use anyhow::{Context, Result};
 use bluer::{Adapter, AddressType};
 use futures::StreamExt;
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -13,7 +18,8 @@ use tracing::{debug, info, warn};
 use crate::auth::ble_keys::{AccountRole, BleKeyDerivation};
 use crate::auth::{Credentials, normalize_bt_address};
 use crate::protocol::{
-    AudioState, BleHeader, DeviceContext, DeviceType, resolve_format_offset, SAMSUNG_COMPANY_ID,
+    AudioState, BleHeader, DeviceContext, DeviceType, PeerNetworkContext, SAMSUNG_COMPANY_ID,
+    resolve_format_offset,
 };
 
 pub mod coc_session;
@@ -85,6 +91,8 @@ pub struct ParsedMcfAdv {
     pub device_type: DeviceType,
     pub context: Option<DeviceContext>,
     pub audio_state: AudioState,
+    /// Peer device-context NS/AP network metadata; never audio state. [FR-035]
+    pub peer_network: Option<PeerNetworkContext>,
     /// L2CAP CoC PSM read from the type 1 LTV record.
     pub coc_psm: Option<u16>,
 }
@@ -105,15 +113,40 @@ pub struct BleAdvEvent {
     pub raw_data: Vec<u8>,
 }
 
+impl BleAdvEvent {
+    /// Peer device-context NS/AP network metadata; never audio state. [FR-035]
+    ///
+    /// `bssid` optionally supplies a Wi-Fi BSSID to derive the comparison AP
+    /// byte; without it the transmitted AP byte is exposed.
+    pub fn peer_network(&self, bssid: Option<&[u8; 6]>) -> Option<PeerNetworkContext> {
+        match self.device_type {
+            DeviceType::Buds => None,
+            _ => self.context.map(|context| context.peer_network(bssid)),
+        }
+    }
+}
+
 /// Parse manufacturer specific data from a BLE advertisement.
 ///
 /// `keys` deobfuscates the LTV block so the type 1 CoC PSM can be read.
-pub fn parse_mcf_manufacturer_data(
+pub fn parse_mcf_manufacturer_data(data: &[u8], keys: &BleKeyDerivation) -> Option<ParsedMcfAdv> {
+    parse_mcf_manufacturer_data_with_bssid(data, keys, None)
+}
+
+/// Parse manufacturer data with an optional Wi-Fi BSSID for peer AP derivation.
+///
+/// [FR-035] Peer NS/AP remain network metadata only; earbud NS audio-state
+/// parsing is unchanged.
+pub fn parse_mcf_manufacturer_data_with_bssid(
     data: &[u8],
     keys: &BleKeyDerivation,
+    bssid: Option<&[u8; 6]>,
 ) -> Option<ParsedMcfAdv> {
     let header = BleHeader::parse(data)?;
-    debug!("Parsed header: version={:02x} subtype={:02x} flags={:02x}", header.version, header.subtype, header.flags);
+    debug!(
+        "Parsed header: version={:02x} subtype={:02x} flags={:02x}",
+        header.version, header.subtype, header.flags
+    );
 
     if header.version != BleHeader::EXPECTED_VERSION
         || header.subtype != BleHeader::EXPECTED_SUBTYPE
@@ -153,8 +186,10 @@ pub fn parse_mcf_manufacturer_data(
         let notification_state = data[7];
         let features = data[8];
 
-        let audio_playback = if notification_state & 0x04 != 0 && data.len() >= 11 {
-            Some(u16::from_be_bytes([data[9], data[10]]))
+        // The optional AP field is one byte at the context offset; store it
+        // zero-extended so both parse paths yield the same AP byte. [FR-035]
+        let audio_playback = if notification_state & 0x04 != 0 && data.len() >= 10 {
+            Some(u16::from(data[9]))
         } else {
             None
         };
@@ -170,8 +205,11 @@ pub fn parse_mcf_manufacturer_data(
         None
     };
 
-    // Unobfuscated fallback audio state from byte 9 (NS byte)
-    let raw_audio_state = if data.len() > 9 {
+    // [FR-035] Only earbud-format advertisements carry NS audio state. Peer
+    // context NS/AP bytes are network metadata and never map to audio state.
+    let earbud_format = matches!(device_type, DeviceType::Buds);
+    // Unobfuscated fallback audio state from byte 9 (earbud NS byte only)
+    let raw_audio_state = if earbud_format && data.len() > 9 {
         match data[9] & 0xF8 {
             0x08 => AudioState::Idle,
             0x48 => AudioState::Streaming,
@@ -181,16 +219,25 @@ pub fn parse_mcf_manufacturer_data(
         AudioState::Disconnected
     };
 
-    let (coc_psm, ltv_context, ltv_audio_state) = match parse_type1_ltv(data, keys) {
+    let (coc_psm, ltv_context, ltv_audio_state) = match parse_type1_ltv(data, keys, earbud_format) {
         Some((psm, ctx, audio)) => (Some(psm), ctx, audio),
         None => (None, None, None),
     };
 
+    let context = ltv_context.or(raw_context);
+    // [FR-035] Peer context exposes NS/AP as network metadata only; earbud
+    // context keeps its unchanged NS audio-state mapping. An explicit BSSID
+    // derives the comparison AP byte; otherwise the transmitted AP byte stays.
+    let peer_network = match device_type {
+        DeviceType::Buds => None,
+        _ => context.as_ref().map(|context| context.peer_network(bssid)),
+    };
     Some(ParsedMcfAdv {
         header,
         device_type,
-        context: ltv_context.or(raw_context),
+        context,
         audio_state: ltv_audio_state.unwrap_or(raw_audio_state),
+        peer_network,
         coc_psm,
     })
 }
@@ -207,6 +254,7 @@ pub fn parse_mcf_manufacturer_data(
 fn parse_type1_ltv(
     data: &[u8],
     keys: &BleKeyDerivation,
+    earbud_format: bool,
 ) -> Option<(u16, Option<DeviceContext>, Option<AudioState>)> {
     debug!(
         "parse_type1_ltv: keys.is_configured()={}, data.len()={}, LTV_START={}",
@@ -221,7 +269,9 @@ fn parse_type1_ltv(
     // Offset 3 bit 7 marks the extended format, which has no inline account
     // LTV block. Walking it would read bytes with the wrong XOR start.
     if data.get(3).is_some_and(|flags| flags & 0x80 != 0) {
-        debug!("Skipping the account-bound LTV walk: extended-format advertisement without an inline account LTV");
+        debug!(
+            "Skipping the account-bound LTV walk: extended-format advertisement without an inline account LTV"
+        );
         return None;
     }
 
@@ -278,14 +328,15 @@ fn parse_type1_ltv(
                     features,
                     audio_playback,
                 };
-                // Active streaming (0x48 / bit 6).
-                let audio_state = if (notification_state & 0xF8) == NS_AUDIO_STREAMING
+                // [FR-035] Active streaming (0x48 / bit 6) applies only to
+                // earbud-format NS bytes; peer NS/AP never produce audio state.
+                let audio_state = if !earbud_format {
+                    AudioState::Disconnected
+                } else if (notification_state & 0xF8) == NS_AUDIO_STREAMING
                     || (notification_state & 0x40) != 0
                 {
                     AudioState::Streaming
-                } else if (notification_state & 0xF8) == NS_AUDIO_IDLE
-                    || notification_state != 0
-                {
+                } else if (notification_state & 0xF8) == NS_AUDIO_IDLE || notification_state != 0 {
                     AudioState::Idle
                 } else {
                     AudioState::Disconnected
@@ -308,13 +359,19 @@ fn parse_type1_ltv(
 /// are accepted only when the type 1 record deobfuscates with the account key to
 /// a full device context and a dynamic LE PSM. The CoC handshake still
 /// authenticates the peer.
+///
+/// An unconfigured key derivation has no account fingerprint, so its
+/// predictable empty-input checksum must never authenticate an advertisement.
 pub fn advertisement_checksum_matches(data: &[u8], keys: &BleKeyDerivation) -> bool {
+    if !keys.is_configured() {
+        return false;
+    }
     match data.get(CHECKSUM_OFFSET) {
         Some(&checksum) if keys.checksum_matches(checksum) => true,
         Some(0) => {
             data.starts_with(&[0x02, 0x18])
                 && matches!(
-                    parse_type1_ltv(data, keys),
+                    parse_type1_ltv(data, keys, false),
                     Some((0x0080..=0x00FF, Some(_), _))
                 )
         }
@@ -328,6 +385,621 @@ pub fn advertisement_checksum_matches(data: &[u8], keys: &BleKeyDerivation) -> b
 /// obfuscated and reports no CoC PSM.
 pub fn scanning_keys(fingerprint: Option<&[u8]>) -> BleKeyDerivation {
     BleKeyDerivation::with_role(fingerprint.unwrap_or_default().to_vec(), AccountRole::Scan)
+}
+
+/// Directory and per-process marker naming the active daemon CoC channel.
+/// [FR-029]
+const DAEMON_CHANNEL_DIR: &str = "seuil";
+const DAEMON_CHANNEL_MARKER_PREFIX: &str = "coc-channel.";
+const DAEMON_CHANNEL_MARKER_SUFFIX: &str = ".state";
+const MAX_DAEMON_CHANNEL_MARKER_BYTES: u64 = 64;
+const MAX_DAEMON_CHANNEL_MARKERS: usize = 256;
+static DAEMON_CHANNEL_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static RUNTIME_DIR_OVERRIDE: std::sync::Mutex<Option<Option<std::ffi::OsString>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn runtime_dir_override() -> Option<Option<std::ffi::OsString>> {
+    RUNTIME_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn xdg_runtime_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    let raw = match runtime_dir_override() {
+        Some(value) => value?,
+        None => std::env::var_os("XDG_RUNTIME_DIR")?,
+    };
+    #[cfg(not(test))]
+    let raw = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let path = PathBuf::from(raw);
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return None;
+    }
+    Some(path)
+}
+
+fn daemon_channel_dir(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(DAEMON_CHANNEL_DIR)
+}
+
+fn daemon_channel_marker_name(pid: u32) -> String {
+    format!("{DAEMON_CHANNEL_MARKER_PREFIX}{pid}{DAEMON_CHANNEL_MARKER_SUFFIX}")
+}
+
+fn daemon_channel_marker_path(runtime_dir: &Path, pid: u32) -> PathBuf {
+    daemon_channel_dir(runtime_dir).join(daemon_channel_marker_name(pid))
+}
+
+fn daemon_channel_marker_pid(name: &str) -> Option<u32> {
+    let digits = name
+        .strip_prefix(DAEMON_CHANNEL_MARKER_PREFIX)?
+        .strip_suffix(DAEMON_CHANNEL_MARKER_SUFFIX)?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let pid = digits.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+fn current_uid() -> Option<u32> {
+    fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+fn marker_error(kind: io::ErrorKind, message: &str) -> io::Error {
+    io::Error::new(kind, message.to_string())
+}
+
+fn validate_runtime_base(runtime_dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(runtime_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(marker_error(
+            io::ErrorKind::InvalidInput,
+            "refusing a runtime directory that is not a real directory",
+        ));
+    }
+    if let Some(uid) = current_uid()
+        && meta.uid() != uid
+    {
+        return Err(marker_error(
+            io::ErrorKind::PermissionDenied,
+            "runtime directory is not owned by the current user",
+        ));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(marker_error(
+            io::ErrorKind::PermissionDenied,
+            "runtime directory has non-private permissions",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_private_channel_dir(dir: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(marker_error(
+            io::ErrorKind::InvalidInput,
+            "daemon channel state directory is not a real directory",
+        ));
+    }
+    if let Some(uid) = current_uid()
+        && meta.uid() != uid
+    {
+        return Err(marker_error(
+            io::ErrorKind::PermissionDenied,
+            "daemon channel state directory is not owned by the current user",
+        ));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(marker_error(
+            io::ErrorKind::PermissionDenied,
+            "daemon channel state directory has non-private permissions",
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_private_channel_dir(dir: &Path) -> io::Result<()> {
+    for attempt in 0..2 {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(marker_error(
+                        io::ErrorKind::InvalidInput,
+                        "refusing a daemon channel state directory that is not a real directory",
+                    ));
+                }
+                if let Some(uid) = current_uid()
+                    && meta.uid() != uid
+                {
+                    return Err(marker_error(
+                        io::ErrorKind::PermissionDenied,
+                        "daemon channel state directory is not owned by the current user",
+                    ));
+                }
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && attempt == 0 => {
+                match fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
+            Err(error) => return Err(error),
+        }
+    }
+    validate_private_channel_dir(dir)
+}
+
+fn parse_marker_content(content: &[u8]) -> Option<(u32, Option<u64>)> {
+    let text = std::str::from_utf8(content).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let pid = trimmed.parse::<u32>().ok()?;
+        return (pid > 0).then_some((pid, None));
+    }
+    let mut pid = None;
+    let mut start = None;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("pid=") {
+            if pid.is_some() || value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let parsed = value.parse::<u32>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            pid = Some(parsed);
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("start=") {
+            if start.is_some()
+                || value.is_empty()
+                || !value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            start = Some(value.parse::<u64>().ok()?);
+            continue;
+        }
+        return None;
+    }
+    Some((pid?, start))
+}
+
+#[cfg(test)]
+fn parse_marker_pid(content: &[u8]) -> Option<u32> {
+    parse_marker_content(content).map(|(pid, _)| pid)
+}
+
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn process_executable_matches(pid: u32, expected_executable: &Path) -> bool {
+    let Ok(recorded_executable) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    if recorded_executable == expected_executable {
+        return true;
+    }
+    match (
+        fs::metadata(&recorded_executable),
+        fs::metadata(expected_executable),
+    ) {
+        (Ok(recorded), Ok(expected)) => {
+            recorded.dev() == expected.dev() && recorded.ino() == expected.ino()
+        }
+        _ => false,
+    }
+}
+
+fn process_marker_is_current(pid: u32, expected_start: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if let Some(expected_start) = expected_start
+        && process_start_time(pid) != Some(expected_start)
+    {
+        return false;
+    }
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    process_executable_matches(pid, &current_exe)
+}
+
+fn read_daemon_channel_marker(path: &Path, expected_pid: u32) -> bool {
+    let Ok(lstat) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if lstat.file_type().is_symlink()
+        || !lstat.is_file()
+        || lstat.len() > MAX_DAEMON_CHANNEL_MARKER_BYTES
+        || lstat.permissions().mode() & 0o077 != 0
+    {
+        return false;
+    }
+    if let Some(uid) = current_uid()
+        && lstat.uid() != uid
+    {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(opened) = file.metadata() else {
+        return false;
+    };
+    if !opened.is_file() || opened.dev() != lstat.dev() || opened.ino() != lstat.ino() {
+        return false;
+    }
+    if opened.len() > MAX_DAEMON_CHANNEL_MARKER_BYTES {
+        return false;
+    }
+    let mut content = Vec::with_capacity(MAX_DAEMON_CHANNEL_MARKER_BYTES as usize + 1);
+    let mut limited = file.take(MAX_DAEMON_CHANNEL_MARKER_BYTES + 1);
+    if limited.read_to_end(&mut content).is_err()
+        || content.len() as u64 > MAX_DAEMON_CHANNEL_MARKER_BYTES
+    {
+        return false;
+    }
+    let Some((pid, start)) = parse_marker_content(&content) else {
+        return false;
+    };
+    if pid != expected_pid {
+        return false;
+    }
+    process_marker_is_current(pid, start)
+}
+
+fn daemon_channel_active_in(runtime_dir: &Path) -> bool {
+    if validate_runtime_base(runtime_dir).is_err() {
+        return false;
+    }
+    let dir = daemon_channel_dir(runtime_dir);
+    if validate_private_channel_dir(&dir).is_err() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut seen = 0usize;
+    for entry in entries {
+        if seen >= MAX_DAEMON_CHANNEL_MARKERS {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(pid) = daemon_channel_marker_pid(&name) else {
+            continue;
+        };
+        seen += 1;
+        if read_daemon_channel_marker(&entry.path(), pid) {
+            return true;
+        }
+    }
+    false
+}
+
+fn current_marker_content(pid: u32) -> String {
+    match process_start_time(pid) {
+        Some(start) => format!("pid={pid}\nstart={start}\n"),
+        None => format!("pid={pid}\n"),
+    }
+}
+
+fn write_marker_entry_file(dir: &Path, pid: u32) -> io::Result<()> {
+    let marker = dir.join(daemon_channel_marker_name(pid));
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(marker_error(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to write through a symlink channel marker",
+                ));
+            }
+            if !meta.is_file() {
+                return Err(marker_error(
+                    io::ErrorKind::InvalidInput,
+                    "channel marker path is not a regular file",
+                ));
+            }
+            if let Some(uid) = current_uid()
+                && meta.uid() != uid
+            {
+                return Err(marker_error(
+                    io::ErrorKind::PermissionDenied,
+                    "channel marker is not owned by the current user",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let content = current_marker_content(pid);
+    if content.len() as u64 > MAX_DAEMON_CHANNEL_MARKER_BYTES {
+        return Err(marker_error(
+            io::ErrorKind::InvalidInput,
+            "channel marker content exceeds the bounded size",
+        ));
+    }
+    let mut temp = None;
+    for _ in 0..8 {
+        let suffix = DAEMON_CHANNEL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(
+            ".{DAEMON_CHANNEL_MARKER_PREFIX}{pid}{DAEMON_CHANNEL_MARKER_SUFFIX}.{}.{}.tmp",
+            std::process::id(),
+            suffix
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temp = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((temp_path, mut file)) = temp else {
+        return Err(marker_error(
+            io::ErrorKind::AlreadyExists,
+            "could not create a private temporary channel marker",
+        ));
+    };
+    let write_result = (|| -> io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+        match fs::symlink_metadata(&marker) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(marker_error(
+                    io::ErrorKind::InvalidInput,
+                    "refusing a symlink or non-file channel marker destination",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(&temp_path, &marker)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
+
+fn clear_own_daemon_channel_marker(runtime_dir: &Path) -> io::Result<()> {
+    let own_pid = std::process::id();
+    let marker = daemon_channel_marker_path(runtime_dir, own_pid);
+    let meta = match fs::symlink_metadata(&marker) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(marker_error(
+            io::ErrorKind::InvalidInput,
+            "refusing to remove a symlink channel marker",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(marker_error(
+            io::ErrorKind::InvalidInput,
+            "channel marker path is not a regular file",
+        ));
+    }
+    if let Some(uid) = current_uid()
+        && meta.uid() != uid
+    {
+        return Err(marker_error(
+            io::ErrorKind::PermissionDenied,
+            "channel marker is not owned by the current user",
+        ));
+    }
+    if meta.len() > MAX_DAEMON_CHANNEL_MARKER_BYTES || meta.permissions().mode() & 0o077 != 0 {
+        return Err(marker_error(
+            io::ErrorKind::PermissionDenied,
+            "channel marker is not a private bounded marker",
+        ));
+    }
+    let Ok(file) = File::open(&marker) else {
+        return Ok(());
+    };
+    let Ok(opened) = file.metadata() else {
+        return Ok(());
+    };
+    if !opened.is_file()
+        || opened.dev() != meta.dev()
+        || opened.ino() != meta.ino()
+        || opened.len() > MAX_DAEMON_CHANNEL_MARKER_BYTES
+    {
+        return Ok(());
+    }
+    let mut content = Vec::with_capacity(MAX_DAEMON_CHANNEL_MARKER_BYTES as usize + 1);
+    let mut limited = file.take(MAX_DAEMON_CHANNEL_MARKER_BYTES + 1);
+    if limited.read_to_end(&mut content).is_err()
+        || content.len() as u64 > MAX_DAEMON_CHANNEL_MARKER_BYTES
+    {
+        return Ok(());
+    }
+    let Some((pid, start)) = parse_marker_content(&content) else {
+        // Own-named marker with corrupt content is a stale own marker.
+        fs::remove_file(&marker)?;
+        return Ok(());
+    };
+    if pid != own_pid {
+        return Ok(());
+    }
+    if let Some(start) = start
+        && process_start_time(own_pid) != Some(start)
+    {
+        // A stale marker for a previous process that had the same PID: remove
+        // it so it cannot be mistaken for this daemon on clear.
+        fs::remove_file(&marker)?;
+        return Ok(());
+    }
+    fs::remove_file(&marker)
+}
+
+fn write_daemon_channel_marker_in(runtime_dir: &Path, active: bool) -> io::Result<()> {
+    match fs::symlink_metadata(runtime_dir) {
+        Ok(_) => validate_runtime_base(runtime_dir)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let dir = daemon_channel_dir(runtime_dir);
+    if active {
+        prepare_private_channel_dir(&dir)?;
+        write_marker_entry_file(&dir, std::process::id())
+    } else {
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => {
+                validate_private_channel_dir(&dir)?;
+                clear_own_daemon_channel_marker(runtime_dir)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Whether this daemon currently has an active CoC command channel. [FR-029]
+///
+/// Reads the user-private runtime markers under `$XDG_RUNTIME_DIR/seuil/` and
+/// accepts any marker whose recorded PID is alive, matches the marker name,
+/// runs the same executable as the reader, and (when recorded) has the same
+/// process start time. Missing runtime state reports inactive.
+#[allow(dead_code)] // Read by the cross-process `doctor` check.
+pub fn daemon_channel_active() -> bool {
+    xdg_runtime_dir().is_some_and(|runtime_dir| daemon_channel_active_in(&runtime_dir))
+}
+
+/// Publishes or clears this process's daemon CoC channel-active marker.
+/// [FR-029]
+pub fn set_daemon_channel_active(active: bool) -> io::Result<()> {
+    let Some(runtime_dir) = xdg_runtime_dir() else {
+        debug!(
+            active,
+            "XDG_RUNTIME_DIR is unset; daemon channel state marker not written"
+        );
+        return Ok(());
+    };
+    write_daemon_channel_marker_in(&runtime_dir, active)
+}
+
+#[cfg(test)]
+pub(crate) static XDG_RUNTIME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_xdg_runtime_test() -> std::sync::MutexGuard<'static, ()> {
+    XDG_RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Serializes XDG_RUNTIME_DIR changes for marker tests without mutating the
+/// process environment read by unrelated tests.
+#[cfg(test)]
+pub(crate) struct XdgRuntimeEnvGuard {
+    previous: Option<Option<std::ffi::OsString>>,
+}
+
+#[cfg(test)]
+impl XdgRuntimeEnvGuard {
+    pub(crate) fn set(value: Option<&Path>) -> Self {
+        let mut slot = RUNTIME_DIR_OVERRIDE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = slot.clone();
+        *slot = Some(value.map(|path| path.as_os_str().to_os_string()));
+        drop(slot);
+        Self { previous }
+    }
+
+    fn restore(&mut self) {
+        *RUNTIME_DIR_OVERRIDE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = self.previous.clone();
+    }
+}
+
+#[cfg(test)]
+impl Drop for XdgRuntimeEnvGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Isolated private `$XDG_RUNTIME_DIR` for public marker API tests.
+#[cfg(test)]
+pub(crate) struct XdgRuntimeTestDir {
+    path: PathBuf,
+    env: XdgRuntimeEnvGuard,
+}
+
+#[cfg(test)]
+impl XdgRuntimeTestDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "seuil-xdg-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("create isolated runtime directory");
+        let env = XdgRuntimeEnvGuard::set(Some(&path));
+        Self { path, env }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl Drop for XdgRuntimeTestDir {
+    fn drop(&mut self) {
+        // Restore XDG_RUNTIME_DIR before removing the path it pointed at.
+        self.env.restore();
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 /// Duplicate-suppression window for unchanged advertisement payloads.
@@ -433,8 +1105,7 @@ pub async fn start_ble_scan(
                 // [FR-012] Cap the duplicate gate so rotating spoofed addresses
                 // cannot grow it without bound.
                 if last_seen.len() >= peer_limit {
-                    last_seen
-                        .retain(|_, (_, seen)| now.duration_since(*seen) < DUPLICATE_WINDOW);
+                    last_seen.retain(|_, (_, seen)| now.duration_since(*seen) < DUPLICATE_WINDOW);
                     if last_seen.len() >= peer_limit {
                         last_seen.clear();
                     }
@@ -442,20 +1113,26 @@ pub async fn start_ble_scan(
                 last_seen.insert(key, (samsung_data.clone(), now));
 
                 debug!(
-                    "Samsung data from {} ({} bytes): {}",
-                    addr,
-                    samsung_data.len(),
-                    hex::encode(samsung_data)
+                    address = %addr,
+                    length = samsung_data.len(),
+                    "Samsung manufacturer data received"
                 );
                 let Some(parsed) = parse_mcf_manufacturer_data(samsung_data, &keys) else {
-                    debug_log_adv(&addr.to_string(), samsung_data);
+                    debug_log_adv(samsung_data);
                     continue;
                 };
+                // [FR-035] Peer NS/AP are network metadata only, never audio state.
+                if let Some(peer) = parsed.peer_network {
+                    debug!(
+                        address = %addr,
+                        network_status = peer.network_status,
+                        wifi_associated = peer.wifi_associated(),
+                        access_point = ?peer.access_point,
+                        "Parsed peer network metadata"
+                    );
+                }
 
-                let address_type = device
-                    .address_type()
-                    .await
-                    .unwrap_or(AddressType::LePublic);
+                let address_type = device.address_type().await.unwrap_or(AddressType::LePublic);
                 let rssi = device.rssi().await.unwrap_or(Some(-100)).unwrap_or(-100);
                 let adv_event = BleAdvEvent {
                     address: addr.to_string(),
@@ -657,9 +1334,7 @@ async fn register_with_backoff(
         {
             Ok(handle) => return handle,
             Err(error) => {
-                warn!(
-                    "BLE advertisement registration failed ({error:#}); retrying in {delay:?}"
-                );
+                warn!("BLE advertisement registration failed ({error:#}); retrying in {delay:?}");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
             }
@@ -806,7 +1481,7 @@ pub fn build_mcf_advertisement_with_account(
     device_type: u8,
     audio_state: AudioState,
     key_derivation: &BleKeyDerivation,
-    bt_address: [u8; 6],
+    _bt_address: [u8; 6],
     coc: u16,
     buds: Option<BudsAdRecord>,
 ) -> Vec<u8> {
@@ -853,15 +1528,9 @@ pub fn build_mcf_advertisement_with_account(
         data[index] ^= table[(seed as usize).wrapping_add(index) % table.len()];
     }
 
-    // Debug: log the exact advertisement bytes
-    tracing::debug!("BLE advertisement: {} bytes", data.len());
-    tracing::debug!("  Hex: {}", hex::encode(&data));
-    tracing::debug!("  Checksum (byte 2): 0x{:02x}", data[2]);
-    tracing::debug!("  BT address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", bt_address[0], bt_address[1], bt_address[2], bt_address[3], bt_address[4], bt_address[5]);
-    if data.len() >= 22 {
-        tracing::debug!("  Type 1 record (bytes 16..22): {}", hex::encode(&data[16..22]));
-    }
-    tracing::debug!("  Fingerprint checksum matches: {}", key_derivation.checksum_matches(data[2]));
+    // Never log the payload or identity fields: it carries the account
+    // checksum, ex_hash, and obfuscated LTV identity bytes.
+    tracing::debug!(length = data.len(), "Built BLE advertisement");
 
     data
 }
@@ -954,16 +1623,18 @@ pub fn build_mcf_scan_response(
     data.push(context.notification_state);
     data.push(context.features);
     if has_audio_playback {
-        data.push(context.audio_playback.unwrap_or(0) as u8);
+        data.push(context.peer_ap_byte().unwrap_or(0));
     }
 
     data
 }
 
-// Debug: log raw advertisement data
-#[allow(dead_code)]
-fn debug_log_adv(address: &str, data: &[u8]) {
-    debug!("Raw MCF adv from {} ({} bytes): {}", address, data.len(), hex::encode(data));
+/// Logs a rejected manufacturer-data payload without exposing its bytes.
+fn debug_log_adv(data: &[u8]) {
+    debug!(
+        length = data.len(),
+        "Rejected manufacturer data that did not parse as Samsung MCF"
+    );
 }
 
 #[cfg(test)]
@@ -1017,7 +1688,10 @@ mod tests {
     fn zero_checksum_is_rejected_without_a_context_record() {
         let keys = scanning_keys(Some(&FINGERPRINT));
 
-        assert!(!advertisement_checksum_matches(&[0x02, 0x18, 0x00, 0x01], &keys));
+        assert!(!advertisement_checksum_matches(
+            &[0x02, 0x18, 0x00, 0x01],
+            &keys
+        ));
     }
 
     #[test]
@@ -1080,11 +1754,15 @@ mod tests {
         );
         let scan_keys = scanning_keys(Some(&FINGERPRINT));
 
-        let parsed = parse_mcf_manufacturer_data(&advertisement, &scan_keys)
-            .expect("advertisement parses");
+        let parsed =
+            parse_mcf_manufacturer_data(&advertisement, &scan_keys).expect("advertisement parses");
 
         assert_eq!(parsed.coc_psm, Some(COC));
-        assert_eq!(parsed.audio_state, AudioState::Idle);
+        assert_eq!(
+            parsed.audio_state,
+            AudioState::Disconnected,
+            "peer context NS is network metadata, not audio state"
+        );
         assert_eq!(parsed.device_type, DeviceType::Phone);
 
         let streaming_adv = build_mcf_advertisement_with_account(
@@ -1097,11 +1775,25 @@ mod tests {
         );
         let parsed_streaming = parse_mcf_manufacturer_data(&streaming_adv, &scan_keys)
             .expect("streaming advertisement parses");
-        assert_eq!(parsed_streaming.audio_state, AudioState::Streaming);
+        assert_eq!(parsed_streaming.audio_state, AudioState::Disconnected);
         assert_eq!(
             parsed_streaming.context.map(|c| c.notification_state),
             Some(NS_AUDIO_STREAMING)
         );
+
+        // Earbud format (device kind 4) keeps the unchanged NS audio mapping.
+        let earbud_adv = build_mcf_advertisement_with_account(
+            4,
+            AudioState::Streaming,
+            &keys(),
+            BT_ADDRESS,
+            COC,
+            None,
+        );
+        let parsed_earbud = parse_mcf_manufacturer_data(&earbud_adv, &scan_keys)
+            .expect("earbud advertisement parses");
+        assert_eq!(parsed_earbud.device_type, DeviceType::Buds);
+        assert_eq!(parsed_earbud.audio_state, AudioState::Streaming);
     }
 
     #[test]
@@ -1125,5 +1817,498 @@ mod tests {
         assert_eq!(scr[16], 0x61);
         assert_eq!(&scr[17..19], &COC.to_be_bytes());
     }
-}
 
+    #[test]
+    fn peer_context_exposes_ns_and_ap_as_network_metadata() {
+        // Offset-3 peer fixture: NS bit 2 set and one-byte AP at offset 9.
+        let payload = [
+            0x02, 0x18, 0x00, 0x01, 0x00, 100, 0x07, 0x04, 0x00, 0x5A, 0x00,
+        ];
+        let parsed = parse_mcf_manufacturer_data(&payload, &keys()).expect("peer payload parses");
+        let peer = parsed
+            .peer_network
+            .expect("non-earbud context exposes peer network metadata");
+        assert_eq!(peer.network_status, 0x04);
+        assert!(peer.wifi_associated());
+        assert_eq!(peer.access_point, Some(0x5A));
+    }
+
+    fn build_account_ltv_with_ap(keys: &BleKeyDerivation, ns: u8, ap: u8) -> Vec<u8> {
+        let ltv = vec![
+            (6 << 4) | LTV_TYPE_COC,
+            (COC >> 8) as u8,
+            COC as u8,
+            0x00,
+            ns,
+            0x00,
+            ap,
+        ];
+        let mut data = vec![
+            0x02,
+            0x18,
+            keys.fingerprint_checksum(),
+            0x00,
+            advertisement_flags(DEVICE_KIND_PHONE),
+        ];
+        data.extend_from_slice(keys.ex_hash());
+        data.extend_from_slice(&[0x21, 16, ltv.len() as u8]);
+        data.extend_from_slice(&ltv);
+        let seed = data[5..13].iter().fold(0u8, |acc, &byte| acc ^ byte);
+        let table = keys.sha256_table();
+        for index in 16..data.len() {
+            data[index] ^= table[(seed as usize).wrapping_add(index) % table.len()];
+        }
+        data
+    }
+
+    #[test]
+    fn raw_and_ltv_paths_expose_the_same_peer_ap_byte() {
+        let keys = keys();
+        let raw_payload = [
+            0x02, 0x18, 0x00, 0x01, 0x00, 100, 0x07, 0x04, 0x00, 0x5A, 0x00,
+        ];
+        let raw = parse_mcf_manufacturer_data(&raw_payload, &scanning_keys(Some(&FINGERPRINT)))
+            .expect("raw peer payload parses");
+        let ltv_data = build_account_ltv_with_ap(&keys, 0x04, 0x5A);
+        let ltv = parse_mcf_manufacturer_data(&ltv_data, &scanning_keys(Some(&FINGERPRINT)))
+            .expect("LTV peer payload parses");
+        let raw_ap = raw.context.and_then(|context| context.peer_ap_byte());
+        let ltv_ap = ltv.context.and_then(|context| context.peer_ap_byte());
+        assert_eq!(raw_ap, Some(0x5A));
+        assert_eq!(ltv_ap, raw_ap);
+        assert_eq!(
+            raw.peer_network.and_then(|peer| peer.access_point),
+            ltv.peer_network.and_then(|peer| peer.access_point)
+        );
+    }
+
+    #[test]
+    fn peer_ns_and_ap_never_change_audio_state() {
+        let keys = keys();
+        let scan_keys = scanning_keys(Some(&FINGERPRINT));
+        for (ns, ap) in [(0x48, 0x5A), (0x08, 0x11), (0x04, 0x7F), (0x00, 0x5A)] {
+            let ltv_data = build_account_ltv_with_ap(&keys, ns, ap);
+            let parsed = parse_mcf_manufacturer_data(&ltv_data, &scan_keys)
+                .expect("LTV peer advertisement parses");
+            assert_eq!(parsed.device_type, DeviceType::Phone);
+            assert_eq!(
+                parsed.audio_state,
+                AudioState::Disconnected,
+                "peer LTV NS/AP must not change audio state"
+            );
+            assert_eq!(
+                parsed.peer_network.and_then(|peer| peer.access_point),
+                Some(ap)
+            );
+        }
+
+        // Raw short-format peer payload: data[4] low nibble selects Phone, and
+        // byte 7/9 are peer NS/AP rather than earbud audio state.
+        for (ns, ap) in [(0x48, 0x5A), (0x08, 0x11), (0x04, 0x7F)] {
+            let payload = [0x02, 0x18, 0x00, 0x01, 0x01, 0x80, 0x07, ns, 0x00, ap, 0x00];
+            let parsed =
+                parse_mcf_manufacturer_data(&payload, &scan_keys).expect("raw peer payload parses");
+            assert_eq!(parsed.device_type, DeviceType::Phone);
+            assert_eq!(parsed.audio_state, AudioState::Disconnected);
+        }
+    }
+
+    #[test]
+    fn peer_network_accessor_derives_ap_from_bssid() {
+        let payload = [
+            0x02, 0x18, 0x00, 0x01, 0x00, 100, 0x07, 0x04, 0x00, 0x5A, 0x00,
+        ];
+        let parsed = parse_mcf_manufacturer_data(&payload, &keys()).expect("peer payload parses");
+        let event = BleAdvEvent {
+            address: "AA:BB:CC:DD:EE:01".to_string(),
+            address_type: AddressType::LePublic,
+            rssi: -60,
+            header: parsed.header,
+            device_type: parsed.device_type,
+            context: parsed.context,
+            audio_state: parsed.audio_state,
+            coc_psm: parsed.coc_psm,
+            raw_data: payload.to_vec(),
+        };
+        let bssid = [0x02, 0x11, 0x22, 0x33, 0x44, 0x0E];
+        let derived = event
+            .peer_network(Some(&bssid))
+            .expect("peer metadata derives from the BSSID");
+        assert!(derived.matches_bssid(&bssid));
+        assert_eq!(
+            event.peer_network(None).and_then(|peer| peer.access_point),
+            Some(0x5A)
+        );
+    }
+
+    #[test]
+    fn earbud_context_has_no_peer_network_metadata() {
+        // Device kind 4 selects Buds; NS 0x48 remains the audio-state anchor.
+        let payload = [
+            0x02, 0x18, 0x00, 0x01, 0x04, 100, 0x07, 0x48, 0x00, 0x48, 0x00,
+        ];
+        let parsed = parse_mcf_manufacturer_data(&payload, &keys()).expect("earbud payload parses");
+        assert_eq!(parsed.device_type, DeviceType::Buds);
+        assert!(parsed.peer_network.is_none());
+        assert_eq!(parsed.audio_state, AudioState::Streaming);
+    }
+
+    #[test]
+    fn unconfigured_keys_never_authenticate_an_advertisement_checksum() {
+        let unconfigured = scanning_keys(None);
+        assert!(!unconfigured.is_configured());
+        let predictable = (0u8..=255)
+            .find(|byte| unconfigured.checksum_matches(*byte))
+            .expect("unconfigured keys produce a predictable checksum");
+        let data = [0x02, 0x18, predictable, 0x00];
+        assert!(
+            !advertisement_checksum_matches(&data, &unconfigured),
+            "an unconfigured scanner must reject every advertisement"
+        );
+    }
+
+    struct TempRuntimeDir(PathBuf);
+
+    impl TempRuntimeDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "seuil-runtime-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+            ));
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("create private temp runtime dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRuntimeDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn own_marker_path(runtime_dir: &Path) -> PathBuf {
+        daemon_channel_marker_path(runtime_dir, std::process::id())
+    }
+
+    fn write_raw_marker_for_pid(runtime_dir: &Path, filename_pid: u32, content: &[u8], mode: u32) {
+        prepare_private_channel_dir(&daemon_channel_dir(runtime_dir))
+            .expect("prepare private state directory");
+        let marker = daemon_channel_marker_path(runtime_dir, filename_pid);
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(mode);
+        let mut file = options.open(&marker).expect("open raw marker");
+        file.write_all(content).expect("write raw marker");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(mode))
+            .expect("set raw marker permissions");
+    }
+
+    fn write_raw_marker(runtime_dir: &Path, content: &[u8], mode: u32) {
+        write_raw_marker_for_pid(runtime_dir, std::process::id(), content, mode);
+    }
+
+    #[test]
+    fn daemon_channel_marker_round_trips_with_private_permissions() {
+        let runtime = TempRuntimeDir::new("roundtrip");
+        assert!(!daemon_channel_active_in(runtime.path()));
+        write_daemon_channel_marker_in(runtime.path(), true).expect("publish marker");
+        assert!(daemon_channel_active_in(runtime.path()));
+        let marker = own_marker_path(runtime.path());
+        let meta = fs::symlink_metadata(&marker).expect("marker exists");
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o077, 0);
+        let dir_meta =
+            fs::symlink_metadata(daemon_channel_dir(runtime.path())).expect("state dir exists");
+        assert_eq!(dir_meta.permissions().mode() & 0o077, 0);
+        let content = fs::read_to_string(&marker).expect("read marker");
+        assert_eq!(
+            content.lines().next(),
+            Some(format!("pid={}", std::process::id()).as_str())
+        );
+        assert!(content.contains("start="));
+        write_daemon_channel_marker_in(runtime.path(), false).expect("clear marker");
+        assert!(!daemon_channel_active_in(runtime.path()));
+        assert!(fs::symlink_metadata(&marker).is_err());
+    }
+
+    #[test]
+    fn daemon_channel_marker_rejects_symlinks_permissions_and_oversize() {
+        let runtime = TempRuntimeDir::new("validation");
+        prepare_private_channel_dir(&daemon_channel_dir(runtime.path()))
+            .expect("prepare state directory");
+        let target = runtime.path().join("target");
+        fs::write(&target, b"pid=1\n").expect("write symlink target");
+        let marker = own_marker_path(runtime.path());
+        std::os::unix::fs::symlink(&target, &marker).expect("create marker symlink");
+        assert!(!daemon_channel_active_in(runtime.path()));
+        assert!(write_daemon_channel_marker_in(runtime.path(), true).is_err());
+        assert!(write_daemon_channel_marker_in(runtime.path(), false).is_err());
+        assert_eq!(
+            fs::read_to_string(&target).expect("target intact"),
+            "pid=1\n"
+        );
+        fs::remove_file(&marker).expect("remove marker symlink");
+
+        write_raw_marker(
+            runtime.path(),
+            format!("pid={}\n", std::process::id()).as_bytes(),
+            0o644,
+        );
+        assert!(!daemon_channel_active_in(runtime.path()));
+        write_daemon_channel_marker_in(runtime.path(), true).expect("replace non-private marker");
+        assert!(daemon_channel_active_in(runtime.path()));
+
+        let too_long = vec![b'x'; (MAX_DAEMON_CHANNEL_MARKER_BYTES + 1) as usize];
+        write_raw_marker(runtime.path(), &too_long, 0o600);
+        assert!(!daemon_channel_active_in(runtime.path()));
+    }
+
+    #[test]
+    fn daemon_channel_marker_rejects_stale_pid_and_wrong_executable() {
+        let runtime = TempRuntimeDir::new("stale");
+        let exe = std::env::current_exe().expect("current executable path");
+        assert!(process_executable_matches(std::process::id(), &exe));
+        assert!(!process_executable_matches(
+            std::process::id(),
+            Path::new("/nonexistent/seuil-test-executable")
+        ));
+        assert!(!process_executable_matches(u32::MAX, &exe));
+        write_raw_marker_for_pid(
+            runtime.path(),
+            u32::MAX,
+            format!("pid={}\n", u32::MAX).as_bytes(),
+            0o600,
+        );
+        assert!(!daemon_channel_active_in(runtime.path()));
+        // A live PID in the filename with a different content PID is ignored.
+        write_raw_marker_for_pid(
+            runtime.path(),
+            777_777,
+            format!("pid={}\n", std::process::id()).as_bytes(),
+            0o600,
+        );
+        assert!(!daemon_channel_active_in(runtime.path()));
+        // A mismatched start time marks a stale marker for a reused PID.
+        write_raw_marker(
+            runtime.path(),
+            format!("pid={}\nstart=0\n", std::process::id()).as_bytes(),
+            0o600,
+        );
+        assert!(!daemon_channel_active_in(runtime.path()));
+        // A matching live marker with the correct start time is active.
+        write_daemon_channel_marker_in(runtime.path(), true).expect("publish valid marker");
+        assert!(daemon_channel_active_in(runtime.path()));
+    }
+
+    #[test]
+    fn daemon_channel_marker_path_and_pid_validation() {
+        assert_eq!(parse_marker_pid(b"pid=42\n"), Some(42));
+        assert_eq!(parse_marker_pid(b"42"), Some(42));
+        assert_eq!(parse_marker_pid(b"pid=0\n"), None);
+        assert_eq!(parse_marker_pid(b"pid=abc\n"), None);
+        assert_eq!(parse_marker_pid(b""), None);
+        assert_eq!(
+            parse_marker_content(b"pid=42\nstart=99\n"),
+            Some((42, Some(99)))
+        );
+        assert_eq!(parse_marker_content(b"pid=42\nstart=bad\n"), None);
+
+        let runtime = TempRuntimeDir::new("base-link");
+        let linked = runtime.path().join("linked-runtime");
+        std::os::unix::fs::symlink(runtime.path(), &linked).expect("create runtime symlink");
+        assert!(!daemon_channel_active_in(&linked));
+        assert!(write_daemon_channel_marker_in(&linked, true).is_err());
+        assert!(write_daemon_channel_marker_in(&linked, false).is_err());
+    }
+
+    #[test]
+    fn public_daemon_channel_api_publishes_reads_and_clears() {
+        let _lock = lock_xdg_runtime_test();
+        let runtime = XdgRuntimeTestDir::new("public");
+        assert!(!daemon_channel_active());
+        set_daemon_channel_active(true).expect("publish marker through public API");
+        assert!(daemon_channel_active());
+        let marker = own_marker_path(runtime.path());
+        assert!(
+            fs::symlink_metadata(&marker)
+                .expect("public marker exists")
+                .is_file()
+        );
+        set_daemon_channel_active(false).expect("clear marker through public API");
+        assert!(!daemon_channel_active());
+        assert!(fs::symlink_metadata(&marker).is_err());
+    }
+
+    #[test]
+    fn public_daemon_channel_api_falls_back_without_valid_runtime_dir() {
+        let _lock = lock_xdg_runtime_test();
+        {
+            let _env = XdgRuntimeEnvGuard::set(None);
+            assert!(!daemon_channel_active());
+            set_daemon_channel_active(true).expect("unset runtime dir is a no-op");
+            assert!(!daemon_channel_active());
+            set_daemon_channel_active(false).expect("unset runtime dir clear is a no-op");
+        }
+        {
+            let _env = XdgRuntimeEnvGuard::set(Some(Path::new("relative/runtime")));
+            assert!(!daemon_channel_active());
+            set_daemon_channel_active(true).expect("relative runtime dir is a no-op");
+        }
+    }
+
+    #[test]
+    fn xdg_runtime_dir_reads_process_env_without_override() {
+        let _lock = lock_xdg_runtime_test();
+        *RUNTIME_DIR_OVERRIDE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        if let Some(path) = xdg_runtime_dir() {
+            assert!(path.is_absolute());
+        }
+    }
+
+    #[test]
+    fn daemon_channel_marker_rejects_bad_base_and_state_directory() {
+        let runtime = TempRuntimeDir::new("dir-validation");
+        write_daemon_channel_marker_in(runtime.path(), false).expect("clear without state dir");
+
+        let missing = runtime.path().join("missing-runtime");
+        assert!(!daemon_channel_active_in(&missing));
+        write_daemon_channel_marker_in(&missing, false).expect("clear missing runtime is no-op");
+
+        let file_base = runtime.path().join("not-a-directory");
+        fs::write(&file_base, b"x").expect("write runtime file");
+        assert!(!daemon_channel_active_in(&file_base));
+        assert!(write_daemon_channel_marker_in(&file_base, true).is_err());
+        assert!(write_daemon_channel_marker_in(&file_base, false).is_err());
+
+        let target = runtime.path().join("target-dir");
+        fs::create_dir(&target).expect("create symlink target dir");
+        let state_dir = daemon_channel_dir(runtime.path());
+        std::os::unix::fs::symlink(&target, &state_dir).expect("create state dir symlink");
+        assert!(!daemon_channel_active_in(runtime.path()));
+        assert!(write_daemon_channel_marker_in(runtime.path(), true).is_err());
+        assert!(write_daemon_channel_marker_in(runtime.path(), false).is_err());
+    }
+
+    #[test]
+    fn daemon_channel_marker_rejects_malformed_content_and_nonfile_targets() {
+        let runtime = TempRuntimeDir::new("content");
+        write_raw_marker(runtime.path(), b"pid=not-a-number\n", 0o600);
+        assert!(!daemon_channel_active_in(runtime.path()));
+        write_raw_marker(runtime.path(), &[0xff, 0xfe], 0o600);
+        assert!(!daemon_channel_active_in(runtime.path()));
+
+        let marker = own_marker_path(runtime.path());
+        fs::remove_file(&marker).expect("remove marker before creating directory");
+        fs::create_dir(&marker).expect("replace marker with directory");
+        assert!(!daemon_channel_active_in(runtime.path()));
+        assert!(write_daemon_channel_marker_in(runtime.path(), false).is_err());
+        assert!(write_daemon_channel_marker_in(runtime.path(), true).is_err());
+    }
+
+    #[test]
+    fn daemon_channel_marker_rejects_nonprivate_state_directory() {
+        let runtime = TempRuntimeDir::new("dir-mode");
+        let dir = daemon_channel_dir(runtime.path());
+        fs::create_dir(&dir).expect("create state dir");
+        let marker = own_marker_path(runtime.path());
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(&marker).expect("create private marker");
+        file.write_all(format!("pid={}\n", std::process::id()).as_bytes())
+            .expect("write marker");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))
+            .expect("relax state dir permissions");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600))
+            .expect("keep marker private");
+        assert!(!daemon_channel_active_in(runtime.path()));
+    }
+
+    #[test]
+    fn daemon_channel_marker_requires_private_runtime_base_for_publish_and_clear() {
+        let runtime = TempRuntimeDir::new("base-perms");
+        write_daemon_channel_marker_in(runtime.path(), true).expect("publish private marker");
+        let marker = own_marker_path(runtime.path());
+        assert!(marker.exists());
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o755))
+            .expect("relax runtime base permissions");
+        assert!(!daemon_channel_active_in(runtime.path()));
+        assert!(write_daemon_channel_marker_in(runtime.path(), true).is_err());
+        assert!(write_daemon_channel_marker_in(runtime.path(), false).is_err());
+        assert!(
+            marker.exists(),
+            "clear must not touch a marker under a shared base"
+        );
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))
+            .expect("restore private runtime base");
+    }
+
+    #[test]
+    #[ignore = "helper process for multi-process marker tests"]
+    fn marker_holder_process() {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn daemon_channel_markers_are_per_process_and_clear_only_own() {
+        let runtime = TempRuntimeDir::new("multi-process");
+        write_daemon_channel_marker_in(runtime.path(), true).expect("publish own marker");
+        assert!(daemon_channel_active_in(runtime.path()));
+
+        let exe = std::env::current_exe().expect("test executable");
+        let mut child = std::process::Command::new(exe)
+            .args(["--ignored", "--exact", "ble::tests::marker_holder_process"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn marker holder process");
+        let child_pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && process_start_time(child_pid).is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let child_start = process_start_time(child_pid).expect("child process start time");
+        assert!(
+            process_marker_is_current(child_pid, Some(child_start)),
+            "helper process must share this test executable"
+        );
+
+        let child_marker = daemon_channel_marker_path(runtime.path(), child_pid);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(&child_marker).expect("create child marker");
+        file.write_all(current_marker_content(child_pid).as_bytes())
+            .expect("write child marker");
+        fs::set_permissions(&child_marker, fs::Permissions::from_mode(0o600))
+            .expect("private child marker");
+        assert!(daemon_channel_active_in(runtime.path()));
+
+        write_daemon_channel_marker_in(runtime.path(), false).expect("clear own marker");
+        assert!(!own_marker_path(runtime.path()).exists());
+        assert!(child_marker.exists());
+        assert!(
+            daemon_channel_active_in(runtime.path()),
+            "another live daemon marker keeps the channel active"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!daemon_channel_active_in(runtime.path()));
+        write_daemon_channel_marker_in(runtime.path(), false).expect("clear own is a no-op");
+        assert!(
+            child_marker.exists(),
+            "clearing must not delete another process's marker file"
+        );
+    }
+}

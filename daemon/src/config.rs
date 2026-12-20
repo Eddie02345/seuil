@@ -16,6 +16,7 @@
 //! # peer_map_limit = 256
 //! # media_threshold_dbfs = -60
 //! # media_window_ms = 200
+//! # stop_hold_ms = 800
 //! ```
 //!
 //! Missing MACs fall back to the enrolled Samsung account device list in
@@ -30,6 +31,10 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 
 use crate::auth::Credentials;
+
+/// Default hold before an active media stream reports a stop, in milliseconds.
+/// [FR-026]
+pub const DEFAULT_STOP_HOLD_MS: u64 = 800;
 
 /// Values read from `config.toml`.
 #[derive(Debug, Deserialize)]
@@ -65,6 +70,11 @@ pub struct FileConfig {
     /// Time the peak must stay above the floor, in milliseconds. [FR-016]
     #[serde(default = "default_media_window_ms")]
     pub media_window_ms: u64,
+    /// Time below the floor before an active stream reports a stop, in
+    /// milliseconds. [FR-026]
+    #[allow(dead_code)] // Read through `FileConfig::stop_hold` by main's media wiring.
+    #[serde(default = "default_stop_hold_ms")]
+    pub stop_hold_ms: u64,
 }
 
 fn default_discover() -> bool {
@@ -103,6 +113,10 @@ fn default_media_window_ms() -> u64 {
     200
 }
 
+fn default_stop_hold_ms() -> u64 {
+    DEFAULT_STOP_HOLD_MS
+}
+
 impl Default for FileConfig {
     fn default() -> Self {
         Self {
@@ -119,6 +133,7 @@ impl Default for FileConfig {
             peer_map_limit: default_peer_map_limit(),
             media_threshold_dbfs: default_media_threshold_dbfs(),
             media_window_ms: default_media_window_ms(),
+            stop_hold_ms: default_stop_hold_ms(),
         }
     }
 }
@@ -162,6 +177,12 @@ impl FileConfig {
     /// Window the peak must stay above the floor. [FR-016]
     pub fn media_window(&self) -> Duration {
         Duration::from_millis(self.media_window_ms.max(1))
+    }
+
+    /// Hold before an active stream reports a stop. [FR-026]
+    #[allow(dead_code)] // Wired into MediaSettings by main's media setup.
+    pub fn stop_hold(&self) -> Duration {
+        Duration::from_millis(self.stop_hold_ms.max(1))
     }
 }
 
@@ -249,8 +270,8 @@ pub fn load_strict() -> Result<FileConfig> {
                 .with_context(|| format!("could not read config file {}", path.display()));
         }
     };
-    let config: FileConfig = toml::from_str(&text)
-        .with_context(|| format!("invalid config file {}", path.display()))?;
+    let config: FileConfig =
+        toml::from_str(&text).with_context(|| format!("invalid config file {}", path.display()))?;
     debug!(path = %path.display(), "Loaded config.toml");
     Ok(config)
 }
@@ -268,9 +289,7 @@ pub fn discover_phone(credentials: Option<&Credentials>) -> Option<String> {
             .or_else(|| {
                 credentials.devices.iter().find(|device| {
                     let kind = device.device_type.to_ascii_uppercase();
-                    device.bt_address.len() == 17
-                        && !kind.contains("PC")
-                        && !kind.contains("WATCH")
+                    device.bt_address.len() == 17 && !kind.contains("PC") && !kind.contains("WATCH")
                 })
             })
             .map(|device| device.bt_address.clone())
@@ -334,5 +353,24 @@ mod tests {
         }
         let dir = config_dir();
         assert!(dir.ends_with("seuil"));
+    }
+
+    #[test]
+    fn stop_hold_defaults_to_800_ms() {
+        // [FR-026] The settled default stop hold is 800 ms.
+        assert_eq!(
+            FileConfig::default().stop_hold(),
+            Duration::from_millis(800)
+        );
+    }
+
+    #[test]
+    fn stop_hold_toml_value_overrides_and_clamps() {
+        // [FR-026] A configured stop_hold_ms value is used; zero clamps to the
+        // smallest non-zero millisecond like the other timing keys.
+        let configured: FileConfig = toml::from_str("stop_hold_ms = 250").unwrap();
+        assert_eq!(configured.stop_hold(), Duration::from_millis(250));
+        let zero: FileConfig = toml::from_str("stop_hold_ms = 0").unwrap();
+        assert_eq!(zero.stop_hold(), Duration::from_millis(1));
     }
 }

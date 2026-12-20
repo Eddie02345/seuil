@@ -7,9 +7,9 @@
 | **Feature** | Media activity filtering and handoff media policy |
 | **Parent feature** | spec-transport-lifecycle-hardening.md |
 | **Sub-features** | None |
-| **Requirement refs** | BR-005, UR-003, UR-004, FR-016, FR-017, FR-018, FR-019, NFR-001 |
+| **Requirement refs** | BR-005, UR-003, UR-004, FR-016, FR-017, FR-018, FR-019, FR-026, FR-038, NFR-001, NFR-008 |
 | **Feature type** | Functionality |
-| **Status** | Draft |
+| **Status** | Review |
 
 Status values: Draft, Review, Approved, Implemented.
 
@@ -215,7 +215,7 @@ The daemon SHALL verify the pause succeeded and complete profile teardown before
 
 | Concern | Target | Approach |
 |---|---|---|
-| Detection latency | Within 1 s of a stream change at defaults (NFR-001) | Peak sampling inside the 200 ms window; no long-blocking probes |
+| Detection latency | Start transitions settle within 1 s of the underlying stream change at defaults (NFR-001, scoped to start transitions by NFR-008); stop transitions settle no later than `stop_hold_ms` (800 ms default) plus one poll interval (NFR-008) | Peak sampling inside the 200 ms start window; no long-blocking probes; stop hold timer on stop transitions |
 
 ## Traceability
 
@@ -225,5 +225,80 @@ The daemon SHALL verify the pause succeeded and complete profile teardown before
 | FR-017 | Requirement 2 | Call-policy tests |
 | FR-018 | Requirement 3 | Probe-failure tests |
 | FR-019 | Requirement 4 | Release and pull ordering tests |
+| FR-026 | Change log: pactl State mapping and stop hold | State-mapping and stop-hold tests |
+| FR-038 | Change log: locale-independent pactl invocation | Locale test with a non-C environment |
 | NFR-001 | Performance considerations | Detection latency test with a synthetic stream |
+| NFR-008 | Change log: stop-hold performance scope | Latency test covering start, stop hold, and poll interval |
 | BR-005 | Business rules RULE-001 to RULE-005 | Acceptance: silent tabs and calls behave per the rules |
+
+## Change log
+
+### 2026-12-18: Open issues #10 and #18 deltas
+
+**ADDED**
+
+#### Requirement: Map pactl sink-input state
+
+The media monitor SHALL parse `pactl` sink-input state so an absent `State:` line defaults to running, a present explicit State is honored, `Corked: yes` is paused, and other explicit non-RUNNING states are inactive.
+
+##### Scenario: Absent State line defaults to running
+
+- **GIVEN** a Debian 13 `pactl list sink-inputs` block with no `State:` line
+- **WHEN** the media monitor parses the block
+- **THEN** the stream state is treated as running
+
+##### Scenario: Explicit State honored
+
+- **GIVEN** a sink-input block with `State: SUSPENDED` or another explicit non-RUNNING state
+- **WHEN** the monitor parses the block
+- **THEN** the stream is inactive
+
+##### Scenario: Corked is paused
+
+- **GIVEN** a sink-input block with `Corked: yes`
+- **WHEN** the monitor parses the block
+- **THEN** the stream is paused and does not count as active media
+
+#### Requirement: Hold stop transitions for stop_hold_ms
+
+The monitor SHALL hold stop transitions for a configurable `stop_hold_ms` defaulting to 800 ms, applied only to stop transitions while the 200 ms start window stays unchanged.
+
+##### Scenario: Bursty stop held for stop_hold_ms
+
+- **GIVEN** active media and `stop_hold_ms` at its 800 ms default
+- **WHEN** a stop sample arrives and activity resumes before the hold expires
+- **THEN** no stop edge is emitted
+- **AND** when activity stays stopped past the hold, one stop edge is emitted
+
+##### Scenario: Start window unchanged
+
+- **GIVEN** an idle media state
+- **WHEN** a stream becomes RUNNING with peak above -60 dBFS across the 200 ms window
+- **THEN** the start edge fires under the baseline 200 ms window
+
+##### Scenario: stop_hold_ms configurable
+
+- **GIVEN** `config.toml` sets a different `stop_hold_ms`
+- **WHEN** a stop transition occurs
+- **THEN** the configured hold is used
+
+#### Requirement: Locale-independent pactl invocation
+
+Every `pactl` invocation SHALL force `LC_ALL=C` so state parsing does not depend on the user locale.
+
+##### Scenario: Non-C user locale
+
+- **GIVEN** the user environment has a non-C locale
+- **WHEN** the media monitor invokes `pactl`
+- **THEN** the subprocess runs with `LC_ALL=C` and parses the C-locale output
+
+##### Scenario: Localized pactl output
+
+- **GIVEN** a desktop environment whose locale would translate `pactl` field names
+- **WHEN** the monitor parses the output
+- **THEN** parsing succeeds because the output is C-locale
+
+**MODIFIED**
+
+- Performance considerations: NFR-001 is scoped to start transitions (idle-to-active settling within 1 s at defaults). Stop transitions settle no later than `stop_hold_ms` (800 ms default) plus one poll interval after the underlying stop (NFR-008).
+- Business rules: RULE-006 added (absent `State:` runs, explicit State honored, `Corked: yes` paused, explicit non-RUNNING inactive, traces FR-026) and RULE-007 added (stop transitions wait `stop_hold_ms` before emitting an idle edge, traces FR-026).

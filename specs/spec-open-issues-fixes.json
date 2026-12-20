@@ -1,0 +1,225 @@
+{
+  "feature": "Open issues fixes: PipeWire state mapping, setup safety, handoff coordinator authority, peer NS/AP metadata, and CoC readiness",
+  "spec_file": "specs/spec-open-issues-fixes.md",
+  "parent_feature": "specs/spec-transport-lifecycle-hardening.md",
+  "sub_features": [],
+  "feature_type": "Architecture",
+  "status": "Draft",
+  "requirement_refs": [
+    "BR-006", "BR-007", "BR-008",
+    "UR-008", "UR-009", "UR-010", "UR-011", "UR-012",
+    "FR-026", "FR-027", "FR-028", "FR-029", "FR-030", "FR-031", "FR-032",
+    "FR-033", "FR-034", "FR-035", "FR-036", "FR-037", "FR-038", "FR-039",
+    "FR-040", "FR-041",
+    "NFR-008", "NFR-009", "NFR-010"
+  ],
+  "related_decision_records": [
+    "docs/decisions/005-handoff-coordinator-authority.md",
+    "docs/decisions/006-galaxy-a54-peer-ns-ap-mapping.md"
+  ],
+  "requirements": [
+    {
+      "id": "REQ-spec-open-issues-001",
+      "name": "Single handoff coordinator authority",
+      "traces_to": ["FR-031", "UR-010", "BR-006"],
+      "statement": "The handoff coordinator alone SHALL decide transfers: watchers deliver observations, the advertiser renders the latest desired state, transport tasks report results, and none of them initiates a transfer itself.",
+      "scenarios": [
+        "Watcher observation routed to coordinator",
+        "Advertiser renders desired state",
+        "Transport task reports result",
+        "Competing inputs serialized"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-002",
+      "name": "Acquisition gating and bearer compatibility",
+      "traces_to": ["FR-032", "UR-010", "BR-006"],
+      "statement": "The coordinator SHALL skip acquisition while Linux holds the Buds audio profile, SHALL allow acquisition on a residual generic BlueZ connection, and SHALL keep ownership direction consistent with the existing BR/EDR bearer model.",
+      "scenarios": [
+        "Skip acquisition while Linux holds audio profile",
+        "Allow acquisition on residual generic connection",
+        "BR/EDR bearer ownership direction preserved"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-003",
+      "name": "Pending exchange lifecycle",
+      "traces_to": ["FR-033", "UR-010", "BR-006"],
+      "statement": "The coordinator SHALL trigger the A2DP pull only from the current pending exchange, exactly once, completing and clearing that exchange atomically on its successful reply before the pull dispatch; stale, rejected, or post-reconnect exchanges never pull A2DP.",
+      "scenarios": [
+        "Delayed reply for current exchange",
+        "Duplicate success reply after completion",
+        "Rejected reply",
+        "Reconnect invalidates old exchange",
+        "Overlapping local playback and phone request"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-004",
+      "name": "Preserved handoff policies",
+      "traces_to": ["FR-034", "UR-010", "BR-006"],
+      "statement": "The coordinator SHALL preserve the 10 s dwell, call handling, and verified pause plus profile teardown before a release reply to the phone.",
+      "scenarios": [
+        "Dwell suppresses rapid transfer",
+        "Call handling preserved",
+        "Release reply after teardown"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-005",
+      "name": "PipeWire state mapping and stop hold",
+      "traces_to": ["FR-026", "UR-008", "BR-007"],
+      "statement": "The media monitor SHALL map pactl sink-input state with absent State running, explicit State honored, Corked yes paused, and other explicit non-RUNNING states inactive, and SHALL hold stop transitions for configurable stop_hold_ms defaulting to 800 ms while keeping the 200 ms start window.",
+      "scenarios": [
+        "Absent State line defaults to running",
+        "Explicit State honored",
+        "Corked is paused",
+        "Bursty stop held for stop_hold_ms",
+        "Start window unchanged",
+        "stop_hold_ms configurable"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-006",
+      "name": "Locale-independent pactl invocation",
+      "traces_to": ["FR-038", "UR-008", "BR-007"],
+      "statement": "Every pactl invocation SHALL force LC_ALL=C so state parsing does not depend on the user locale.",
+      "scenarios": [
+        "Non-C user locale",
+        "Localized pactl output"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-007",
+      "name": "CoC readiness gate before the Samsung handshake",
+      "traces_to": ["FR-037", "UR-010", "BR-006"],
+      "statement": "The daemon SHALL verify CoC socket connectivity and negotiated security before starting the Samsung handshake and SHALL NOT start the handshake when either check fails.",
+      "scenarios": [
+        "Ready channel starts handshake",
+        "Socket not connected",
+        "Negotiated security missing"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-008",
+      "name": "Peer NS/AP network metadata mapping",
+      "traces_to": ["FR-035", "UR-012", "BR-008"],
+      "statement": "The peer context parser SHALL treat peer NS as a network-status bitset with bit 2 (0x04) indicating Wi-Fi association, SHALL derive the AP byte from the Wi-Fi BSSID for Continuity access-point comparison, and SHALL keep peer NS/AP out of audio-state parsing; the verified Galaxy A54 mapping SHALL be recorded in docs/PROTOCOL_SPEC.md and docs/decisions/006-galaxy-a54-peer-ns-ap-mapping.md.",
+      "scenarios": [
+        "Peer NS bit 2 reports Wi-Fi association",
+        "Peer AP derives from Wi-Fi BSSID",
+        "Peer NS/AP not treated as audio state",
+        "Earbud NS parsing unchanged",
+        "Verified mapping recorded"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-009",
+      "name": "Explicit call-state observation",
+      "traces_to": ["FR-036", "UR-012", "BR-008"],
+      "statement": "Call policy SHALL consume an explicit call-state observation rather than inferring call state from peer NS or audio-state bytes.",
+      "scenarios": [
+        "Explicit active call state",
+        "Explicit inactive call state",
+        "Peer metadata does not drive call policy"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-010",
+      "name": "Profile ownership and route readiness instrumentation",
+      "traces_to": ["FR-039", "NFR-010", "UR-012", "BR-006"],
+      "statement": "The daemon SHALL emit instrumentation for Buds profile ownership and audio route readiness, observable in logs or diagnostics, bounded, human-readable, and free of credentials.",
+      "scenarios": [
+        "Profile ownership change observed",
+        "Route readiness change observed",
+        "No credential exposure"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-011",
+      "name": "Setup browser launch detached and unit path safe",
+      "traces_to": ["FR-027", "FR-030", "UR-009", "UR-011", "BR-007"],
+      "statement": "Setup SHALL spawn xdg-open detached without waiting for its exit, SHALL write the running executable path into the user unit ExecStart supporting packaged /usr/bin/seuil and portable ~/.local/bin/seuil, and SHALL render the path as one systemd-quoted argument with embedded quotes and backslashes escaped and each percent doubled.",
+      "scenarios": [
+        "Slow or hung browser does not block setup",
+        "Spawn failure surfaced",
+        "Portable executable path",
+        "Packaged executable path",
+        "Path with spaces quoted as one argument",
+        "Quotes and backslashes escaped",
+        "Percent doubled for specifier safety"
+      ]
+    },
+    {
+      "id": "REQ-spec-open-issues-012",
+      "name": "Documentation deliverables and unverified hardware checklist",
+      "traces_to": ["FR-028", "FR-029", "FR-040", "FR-041", "UR-011", "UR-012", "BR-008"],
+      "statement": "The README Troubleshooting section SHALL document Galaxy Buds4 Pro separate LE and Classic addresses and turning off audio for the PC on the phone; verification documentation SHALL list physical transfer, call-priority, and latency checks as explicit unverified hardware checklist items; and the coordinator specification plus numbered decision records SHALL exist.",
+      "scenarios": [
+        "Buds4 Pro dual addresses documented",
+        "Phone audio note documented",
+        "Checklist covers three physical checks",
+        "Hardware item not marked passed without hardware",
+        "Doctor coc-psm active-channel behavior",
+        "Missing artifact fails acceptance"
+      ]
+    }
+  ],
+  "non_functional_requirements": [
+    {
+      "id": "NFR-008",
+      "statement": "Start transitions settle within 1 s; stop transitions within stop_hold_ms (800 ms default) plus one poll interval.",
+      "verified_by": "Latency test covering start, stop hold, and poll interval"
+    },
+    {
+      "id": "NFR-009",
+      "statement": "BlueZ 5.83 or newer is the minimum runtime version.",
+      "verified_by": "Dependency table review"
+    },
+    {
+      "id": "NFR-010",
+      "statement": "Profile ownership and route readiness instrumentation bounded, human-readable, and credential-free.",
+      "verified_by": "Log review plus credential-output test"
+    }
+  ],
+  "diagrams": [
+    {
+      "name": "Issue-set architecture data flow",
+      "source": "specs/spec-open-issues-fixes-architecture.mmd",
+      "rendered": false,
+      "note": "mermaid-cli (mmdc) unavailable in this environment; source embedded in the Markdown Topology section"
+    },
+    {
+      "name": "Pending exchange lifecycle sequence",
+      "source": "specs/spec-open-issues-fixes-pending-exchange.mmd",
+      "rendered": false,
+      "note": "mermaid-cli (mmdc) unavailable in this environment; source embedded in the Markdown Pending exchange sequence section"
+    }
+  ],
+  "traceability": [
+    { "requirement": "FR-026", "section": "REQ-spec-open-issues-005", "verified_by": "State-mapping and stop-hold tests" },
+    { "requirement": "FR-027", "section": "REQ-spec-open-issues-011", "verified_by": "Setup spawn test" },
+    { "requirement": "FR-028", "section": "REQ-spec-open-issues-012", "verified_by": "README review" },
+    { "requirement": "FR-029", "section": "REQ-spec-open-issues-012", "verified_by": "Doctor active-channel test" },
+    { "requirement": "FR-030", "section": "REQ-spec-open-issues-011", "verified_by": "ExecStart quoting tests" },
+    { "requirement": "FR-031", "section": "REQ-spec-open-issues-001", "verified_by": "Coordinator authority tests" },
+    { "requirement": "FR-032", "section": "REQ-spec-open-issues-002", "verified_by": "Acquisition-gate tests" },
+    { "requirement": "FR-033", "section": "REQ-spec-open-issues-003", "verified_by": "Exchange lifecycle tests" },
+    { "requirement": "FR-034", "section": "REQ-spec-open-issues-004", "verified_by": "Dwell, call, and release-ordering tests" },
+    { "requirement": "FR-035", "section": "REQ-spec-open-issues-008", "verified_by": "Parser tests plus protocol-notes review" },
+    { "requirement": "FR-036", "section": "REQ-spec-open-issues-009", "verified_by": "Call-policy tests" },
+    { "requirement": "FR-037", "section": "REQ-spec-open-issues-007", "verified_by": "Readiness-gate tests" },
+    { "requirement": "FR-038", "section": "REQ-spec-open-issues-006", "verified_by": "Locale test" },
+    { "requirement": "FR-039", "section": "REQ-spec-open-issues-010", "verified_by": "Log observation tests" },
+    { "requirement": "FR-040", "section": "REQ-spec-open-issues-012", "verified_by": "Checklist review" },
+    { "requirement": "FR-041", "section": "REQ-spec-open-issues-012", "verified_by": "Artifact review of the spec plus decision records" },
+    { "requirement": "BR-006", "section": "REQ-spec-open-issues-001 to 004, 007, 010, 012", "verified_by": "SC-103, SC-105, SC-107 acceptance review" },
+    { "requirement": "BR-007", "section": "REQ-spec-open-issues-005, 006, 011, 012", "verified_by": "SC-101, SC-102 acceptance review" },
+    { "requirement": "BR-008", "section": "REQ-spec-open-issues-008, 009, 012", "verified_by": "SC-104, SC-106 acceptance review" },
+    { "requirement": "UR-008", "section": "REQ-spec-open-issues-005, 006", "verified_by": "State-mapping tests" },
+    { "requirement": "UR-009", "section": "REQ-spec-open-issues-011", "verified_by": "ExecStart tests" },
+    { "requirement": "UR-010", "section": "REQ-spec-open-issues-001 to 004, 007, 010", "verified_by": "Coordinator scenario tests" },
+    { "requirement": "UR-011", "section": "REQ-spec-open-issues-011, 012", "verified_by": "Setup and README review" },
+    { "requirement": "UR-012", "section": "REQ-spec-open-issues-008 to 010, 012", "verified_by": "Parser and checklist review" }
+  ]
+}
