@@ -1695,8 +1695,61 @@ async fn watch_buds_ownership(
 ) {
     use futures::StreamExt;
 
+    // BlueZ's `Device1.Connected` is true for any link, including the LE link
+    // Galaxy Buds open now and then to a bonded host. Only the audio-capable
+    // BR/EDR link means this PC owns the Buds, so BlueZ 5.8x's
+    // `Bearer.BREDR1.Connected` is preferred; older BlueZ falls back to
+    // `Device1.Connected`.
+    let system_bus = zbus::Connection::system().await.ok();
+    let bredr_path = format!(
+        "/org/bluez/{}/dev_{}",
+        adapter.name(),
+        buds_address.to_string().replace(':', "_")
+    );
+
     let mut last: Option<bool> = None;
     loop {
+        if let Some(bus) = &system_bus
+            && let Some(proxy) = bredr_bearer_proxy(bus, &bredr_path).await
+        {
+            // Subscribe before the first read so no change is missed.
+            let mut changes = proxy.receive_property_changed::<bool>("Connected").await;
+            let connected = proxy.get_property::<bool>("Connected").await.unwrap_or(false);
+            if !publish_buds_ownership(
+                connected,
+                &mut last,
+                buds_address,
+                adv_id,
+                &tx,
+                &local_playback,
+                &switch_state,
+            )
+            .await
+            {
+                return;
+            }
+            while let Some(change) = changes.next().await {
+                let Ok(connected) = change.get().await else {
+                    continue;
+                };
+                if !publish_buds_ownership(
+                    connected,
+                    &mut last,
+                    buds_address,
+                    adv_id,
+                    &tx,
+                    &local_playback,
+                    &switch_state,
+                )
+                .await
+                {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+
         let device = match adapter.device(buds_address) {
             Ok(device) => device,
             Err(error) => {
@@ -1707,19 +1760,18 @@ async fn watch_buds_ownership(
         };
 
         let connected = device.is_connected().await.unwrap_or(false);
-        if last != Some(connected) {
-            last = Some(connected);
-            let buds = connected.then_some(ble::BudsAdRecord {
-                adv_id,
-                flags: ble::BUDS_AD_FLAGS_CONNECTED,
-            });
-            info!(%buds_address, connected, "Buds ownership changed; updating the advertisement");
-            if !connected {
-                release_local_playback(&local_playback, &switch_state).await;
-            }
-            if tx.send(ble::AdvUpdate::Buds(buds)).await.is_err() {
-                return;
-            }
+        if !publish_buds_ownership(
+            connected,
+            &mut last,
+            buds_address,
+            adv_id,
+            &tx,
+            &local_playback,
+            &switch_state,
+        )
+        .await
+        {
+            return;
         }
 
         let mut events = match device.events().await {
@@ -1733,26 +1785,66 @@ async fn watch_buds_ownership(
         while let Some(event) = events.next().await {
             if let bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(connected)) =
                 event
-            {
-                if last == Some(connected) {
-                    continue;
-                }
-                last = Some(connected);
-                let buds = connected.then_some(ble::BudsAdRecord {
+                && !publish_buds_ownership(
+                    connected,
+                    &mut last,
+                    buds_address,
                     adv_id,
-                    flags: ble::BUDS_AD_FLAGS_CONNECTED,
-                });
-                info!(%buds_address, connected, "Buds ownership changed; updating the advertisement");
-                if !connected {
-                    release_local_playback(&local_playback, &switch_state).await;
-                }
-                if tx.send(ble::AdvUpdate::Buds(buds)).await.is_err() {
-                    return;
-                }
+                    &tx,
+                    &local_playback,
+                    &switch_state,
+                )
+                .await
+            {
+                return;
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
+}
+
+/// A proxy for the Buds' BR/EDR bearer, when this BlueZ exposes one.
+async fn bredr_bearer_proxy(
+    bus: &zbus::Connection,
+    path: &str,
+) -> Option<zbus::Proxy<'static>> {
+    let proxy = zbus::Proxy::new(
+        bus,
+        "org.bluez",
+        path.to_owned(),
+        "org.bluez.Bearer.BREDR1",
+    )
+    .await
+    .ok()?;
+    proxy.get_property::<bool>("Connected").await.ok()?;
+    Some(proxy)
+}
+
+/// Mirrors a change of the Buds' ownership into the advertisement.
+///
+/// Returns `false` when the advertiser is gone and the watcher should stop.
+async fn publish_buds_ownership(
+    connected: bool,
+    last: &mut Option<bool>,
+    buds_address: bluer::Address,
+    adv_id: u16,
+    tx: &mpsc::Sender<ble::AdvUpdate>,
+    local_playback: &Arc<std::sync::atomic::AtomicBool>,
+    switch_state: &Arc<tokio::sync::Mutex<SwitchState>>,
+) -> bool {
+    if *last == Some(connected) {
+        return true;
+    }
+    *last = Some(connected);
+    let buds = connected.then_some(ble::BudsAdRecord {
+        adv_id,
+        flags: ble::BUDS_AD_FLAGS_CONNECTED,
+    });
+    info!(%buds_address, connected, "Buds ownership changed; updating the advertisement");
+    if !connected {
+        release_local_playback(local_playback, switch_state).await;
+    }
+    tx.send(ble::AdvUpdate::Buds(buds)).await.is_ok()
 }
 
 /// Pauses local playback after the Buds leave this PC, so the next local play
@@ -2328,5 +2420,78 @@ mod tests {
             handoff::SwitchReason::Media
         );
         assert!(!state.may_request(now, Duration::from_secs(10), handoff::SwitchReason::Media));
+    }
+
+    fn ownership_fixture() -> (
+        mpsc::Sender<ble::AdvUpdate>,
+        mpsc::Receiver<ble::AdvUpdate>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<tokio::sync::Mutex<SwitchState>>,
+    ) {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            tx,
+            rx,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(tokio::sync::Mutex::new(SwitchState::default())),
+        )
+    }
+
+    const OWNERSHIP_BUDS: bluer::Address = bluer::Address::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    const OWNERSHIP_RECORD: ble::BudsAdRecord = ble::BudsAdRecord {
+        adv_id: 0x1234,
+        flags: ble::BUDS_AD_FLAGS_CONNECTED,
+    };
+
+    #[tokio::test]
+    async fn ownership_is_published_once_per_change() {
+        let (tx, mut rx, playing, state) = ownership_fixture();
+        let mut last = None;
+
+        for connected in [true, true, false, false] {
+            assert!(
+                publish_buds_ownership(
+                    connected,
+                    &mut last,
+                    OWNERSHIP_BUDS,
+                    0x1234,
+                    &tx,
+                    &playing,
+                    &state,
+                )
+                .await
+            );
+        }
+        drop(tx);
+
+        assert_eq!(rx.recv().await, Some(ble::AdvUpdate::Buds(Some(OWNERSHIP_RECORD))));
+        assert_eq!(rx.recv().await, Some(ble::AdvUpdate::Buds(None)));
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn losing_the_buds_starts_the_dwell_without_playback_to_pause() {
+        let (tx, _rx, playing, state) = ownership_fixture();
+        let mut last = Some(true);
+
+        assert!(
+            publish_buds_ownership(false, &mut last, OWNERSHIP_BUDS, 0x1234, &tx, &playing, &state)
+                .await
+        );
+
+        assert_eq!(last, Some(false));
+        assert!(state.lock().await.last_request.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_closed_advertiser_channel_stops_the_watcher() {
+        let (tx, rx, playing, state) = ownership_fixture();
+        drop(rx);
+        let mut last = None;
+
+        assert!(
+            !publish_buds_ownership(true, &mut last, OWNERSHIP_BUDS, 0x1234, &tx, &playing, &state)
+                .await
+        );
     }
 }
