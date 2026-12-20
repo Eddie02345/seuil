@@ -318,7 +318,7 @@ AES-256-GCM encrypted with a local key.
 | Buds never move | BlueZ must see the Buds as paired; the phone must be unlocked once after boot for Auto Switch |
 | No playback trigger | Check that a PipeWire playback stream is RUNNING above the peak threshold (default -60 dBFS) across the 200 ms window; `playerctl -a status` is supplementary and never triggers a handoff alone |
 | Galaxy Buds4 Pro shows only one address, pairs to the wrong one, or reports `BR/EDR not supported` | Pair and select the Classic address; see [Galaxy Buds4 Pro addresses](#galaxy-buds4-pro-addresses) |
-| Phone keeps sending audio to the PC or treats the PC as a speaker/headset | Turn off media audio for the PC on the phone; see [Phone treats the PC as a speaker or headset](#phone-treats-the-pc-as-a-speaker-or-headset) |
+| Phone keeps sending audio to the PC or treats the PC as a speaker/headset | Turn off Media audio and Calls for the PC on the phone; see [Phone treats the PC as a speaker or headset](#phone-treats-the-pc-as-a-speaker-or-headset) |
 
 ### Phone does not answer
 
@@ -331,6 +331,12 @@ nothing after the ready event, check these on the phone:
 - The phone has been unlocked at least once since boot.
 - The Samsung Continuity service (`com.samsung.android.mcfds`) is running and
   allowed to run in the background.
+- **Call audio** and **Media audio** are off for the Linux machine in the
+  phone's Bluetooth settings (Settings > Connections > Bluetooth > the gear next
+  to the machine; keep it paired). With them on, the phone counts the machine as
+  another headset and declines to take the Buds, and `seuil` logs nothing about
+  it. The phone's `mcfds` log shows `hasHeadset - Other bluetooth device is
+  already connected`.
 - The Buds are connected to the phone before testing the handoff.
 
 The first daemon start can take a few minutes to settle while the phone
@@ -361,11 +367,12 @@ and pair the Classic address again.
 ### Phone treats the PC as a speaker or headset
 
 If the phone routes media or calls to the Linux PC instead of the phone or the
-Buds, turn off audio for the PC on the phone:
+Buds, or declines to take the Buds because it counts the PC as another headset
+(see [Phone does not answer](#phone-does-not-answer)), turn off audio for the
+PC on the phone:
 
 1. Open Bluetooth settings on the phone and select the Linux PC entry.
-2. Turn off **Media audio** (audio playback) and, if present, **Calls**
-   (call audio).
+2. Turn off **Media audio** (audio playback) and **Calls** (call audio).
 3. Reconnect the phone or start playback again and check the handoff.
 
 Seuil needs only the BLE Continuity connection to the PC; disabling the

@@ -427,4 +427,4 @@ The daemon SHALL emit bounded, human-readable, credential-free records for Buds 
 
 - Components: the Handoff state machine row's decision authority moves to the handoff coordinator (sub-feature spec-open-issues-fixes.md); the state machine keeps dwell timing and call-guard data, and reports transitions to the coordinator.
 - Events: the events table gains `profile.ownership` (new owner and reason; consumers logs and diagnostics) and `route.readiness` (readiness state; consumers logs and diagnostics), both at least once, produced by the instrumentation recorder.
-- Compatibility: the coordinator contract in spec-open-issues-fixes.md stays consistent with the BR/EDR bearer ownership direction and does not duplicate the bearer-ownership work tracked in open PR #20.
+- Compatibility: the coordinator contract in spec-open-issues-fixes.md stays consistent with the merged PR #20 BR/EDR bearer ownership direction and does not duplicate that work.

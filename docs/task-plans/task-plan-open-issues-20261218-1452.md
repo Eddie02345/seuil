@@ -13,7 +13,7 @@
 - **Delta sources:** `docs/requirements/FR-NFR-seuil-open-issues.md`, `URD-seuil-open-issues.md`, `BRD-seuil-open-issues.md`, `requirements-seuil-open-issues.json`
 - **Decision records:** `docs/decisions/005-handoff-coordinator-authority.md`, `docs/decisions/006-galaxy-a54-peer-ns-ap-mapping.md`; settled answers in `DECISIONS.md`
 - **Issue set:** #10 (PipeWire parsing, setup browser, README, doctor), #11 (ExecStart path), #12 (handoff coordinator), #13 (peer NS/AP), #18 (readiness, instrumentation, LC_ALL=C, checklist)
-- **PR #20 boundary:** the coordinator adds no second BR/EDR bearer-ownership record; PR #20 owns that direction (spec line 93)
+- **PR #20 boundary:** the coordinator adds no second BR/EDR bearer-ownership record; the merged PR #20 bearer-aware ownership observation feeds the coordinator (spec line 93)
 
 Code-skill reference names below match those already used in `docs/task-plans/task-plan-seuil-steamos-hardening-20261118-215437.md`; the code skill directory is outside this session's read scope, so existence is taken from that plan rather than re-globbed.
 
@@ -83,7 +83,7 @@ The settled boundaries every step traces to; full scenarios live in the spec and
 - **Files:** `daemon/src/handoff/mod.rs` (modify), `daemon/src/main.rs` (modify)
 - **Satisfies:** [FR-031 -> UR-010 -> SC-103], [FR-033 -> UR-010 -> SC-103], [FR-034 -> UR-010]
 - **Code references:** `languages/rust.md`, `patterns/rust/background-job.md`
-- **Notes:** Make the coordinator the sole transfer authority: watchers deliver observations only, the advertiser renders the latest desired state, transport tasks report results, and overlapping inputs are serialized in the coordinator. Introduce a pending-exchange table the coordinator owns: only the current exchange can trigger the A2DP pull (`pull_a2dp`, `daemon/src/main.rs:1222`); a successful reply atomically completes and clears the exchange before the pull dispatch so a duplicate reply cannot pull again; rejection clears the exchange with no pull; a channel reconnect (`channel.closed`) invalidates the current exchange and stale replies are ignored. Preserve the 10 s dwell gate (`dwell_elapsed`, `daemon/src/main.rs:1064`), HFP call handling, and the verified pause plus profile teardown ordering before the release reply to the phone. PR #20 owns the BR/EDR bearer-ownership direction: the coordinator adds no second competing record of it and keeps its ownership reads consistent with the existing BR/EDR bearer model.
+- **Notes:** Make the coordinator the sole transfer authority: watchers deliver observations only, the advertiser renders the latest desired state, transport tasks report results, and overlapping inputs are serialized in the coordinator. Introduce a pending-exchange table the coordinator owns: only the current exchange can trigger the A2DP pull (`pull_a2dp`, `daemon/src/main.rs:1222`); a successful reply atomically completes and clears the exchange before the pull dispatch so a duplicate reply cannot pull again; rejection clears the exchange with no pull; a channel reconnect (`channel.closed`) invalidates the current exchange and stale replies are ignored. Preserve the 10 s dwell gate (`dwell_elapsed`, `daemon/src/main.rs:1064`), HFP call handling, and the verified pause plus profile teardown ordering before the release reply to the phone. PR #20's merged BR/EDR bearer-ownership direction feeds the watcher observation: the coordinator adds no second competing record of it and keeps its ownership reads consistent with the existing BR/EDR bearer model.
 
 ### Step 6: Acquisition gating and CoC readiness gate
 
@@ -127,4 +127,4 @@ The settled boundaries every step traces to; full scenarios live in the spec and
 - Physical execution of both-direction transfer, call-priority, and latency checks stays out of scope; they exist only as unverified checklist items (BRD `docs/requirements/BRD-seuil-open-issues.md`, section 4).
 - Phone-side protocol changes: none; only the Linux peer adapts.
 - No protocol-spec overhaul beyond the verified A54 NS/AP mapping and affected notes.
-- PR #20 keeps ownership of the BR/EDR bearer-ownership direction; the coordinator must not add a competing record (spec line 93).
+- PR #20's merged BR/EDR bearer-ownership direction feeds the coordinator through the ownership observation; the coordinator must not add a competing record (spec line 93).

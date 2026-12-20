@@ -9,9 +9,10 @@ watchers, connection watchers, the advertiser, and transport tasks could each
 initiate or influence a transfer, so concurrent local playback and phone
 requests raced. Duplicate or premature A2DP pulls followed delayed replies,
 rejections, reconnects, and overlapping requests, and acquisition could fire
-while Linux already held the Buds audio profile. The contract must also stay
-compatible with the BR/EDR bearer ownership direction developed in open
-PR #20, without duplicating that work.
+while Linux already held the Buds audio profile. The contract also preserves
+PR #20's BR/EDR bearer ownership direction: the ownership watcher follows
+`Bearer.BREDR1.Connected` when BlueZ exposes it, without creating a second
+ownership record.
 
 ## Decision
 One handoff coordinator owns every transfer decision. Watchers deliver
@@ -53,9 +54,9 @@ gate state observable.
   moves.
 - The readiness gate converts opaque post-handshake failures into named,
   logged pre-handshake failures.
-- Deferring BR/EDR bearer ownership direction to open PR #20 keeps one owner
-  for that concern; this decision only requires the coordinator to remain
-  consistent with it.
+- PR #20's BR/EDR bearer ownership direction stays in the watcher observation
+  source; the coordinator consumes that observation and adds no second
+  ownership record.
 
 ## Alternatives Considered
 - Distributed decisions: each component decides its own transfers. Rejected:
@@ -70,7 +71,8 @@ gate state observable.
   stale or rejected exchanges; skip reasons observable.
 - Negative: the coordinator is a serialization point; its state must survive
   reconnects and invalidate cleanly.
-- Neutral: BR/EDR bearer ownership direction stays owned by open PR #20.
+- Neutral: PR #20's BR/EDR bearer ownership direction feeds the watcher
+  observation; the coordinator remains its sole decision authority.
 
 ## References
 - Specification: `specs/spec-open-issues-fixes.md`
@@ -80,4 +82,4 @@ gate state observable.
 
 ## Related Decisions
 - 003-steamos-deck-support.md (dwell and timing defaults)
-- Open PR #20 (BR/EDR bearer ownership direction, owned there)
+- PR #20 (BR/EDR bearer ownership direction, merged; the watcher reports its observation to the coordinator)

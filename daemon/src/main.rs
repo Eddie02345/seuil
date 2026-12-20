@@ -1877,6 +1877,12 @@ fn notify_channel_connected(reports: &mpsc::UnboundedSender<ChannelReport>, addr
 ///
 /// [FR-031] The watcher only delivers observations. The coordinator decides
 /// the desired type-3 record, local playback pause, dwell, and all transfers.
+///
+/// BlueZ's `Device1.Connected` is true for any link, including the LE link
+/// Galaxy Buds open now and then to a bonded host. Only the audio-capable
+/// BR/EDR link means this PC owns the Buds, so BlueZ 5.8x's
+/// `Bearer.BREDR1.Connected` is preferred; older BlueZ falls back to
+/// `Device1.Connected`.
 async fn watch_buds_ownership(
     adapter: Arc<Adapter>,
     buds_address: bluer::Address,
@@ -1885,8 +1891,53 @@ async fn watch_buds_ownership(
 ) {
     use futures::StreamExt;
 
+    let system_bus = zbus::Connection::system().await.ok();
+    let bredr_path = bredr_bearer_path(adapter.name(), buds_address);
+
     let mut last: Option<bool> = None;
     loop {
+        if let Some(bus) = &system_bus
+            && let Some(proxy) = bredr_bearer_proxy(bus, &bredr_path).await
+        {
+            // Subscribe before the first read so no change is missed.
+            let mut changes = proxy.receive_property_changed::<bool>("Connected").await;
+            let connected = proxy
+                .get_property::<bool>("Connected")
+                .await
+                .unwrap_or(false);
+            if !publish_buds_observation(
+                connected,
+                &mut last,
+                Some(&adapter),
+                buds_address,
+                adv_id,
+                &tx,
+            )
+            .await
+            {
+                return;
+            }
+            while let Some(change) = changes.next().await {
+                let Ok(connected) = change.get().await else {
+                    continue;
+                };
+                if !publish_buds_observation(
+                    connected,
+                    &mut last,
+                    Some(&adapter),
+                    buds_address,
+                    adv_id,
+                    &tx,
+                )
+                .await
+                {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+
         let device = match adapter.device(buds_address) {
             Ok(device) => device,
             Err(error) => {
@@ -1897,12 +1948,17 @@ async fn watch_buds_ownership(
         };
 
         let connected = device.is_connected().await.unwrap_or(false);
-        if last != Some(connected) {
-            last = Some(connected);
-            if !report_buds_observation(Some(&adapter), buds_address, adv_id, connected, &tx).await
-            {
-                return;
-            }
+        if !publish_buds_observation(
+            connected,
+            &mut last,
+            Some(&adapter),
+            buds_address,
+            adv_id,
+            &tx,
+        )
+        .await
+        {
+            return;
         }
 
         let mut events = match device.events().await {
@@ -1914,23 +1970,48 @@ async fn watch_buds_ownership(
             }
         };
         while let Some(event) = events.next().await {
-            if let bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(
-                connected,
-            )) = event
+            if let bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(connected)) =
+                event
+                && !publish_buds_observation(
+                    connected,
+                    &mut last,
+                    Some(&adapter),
+                    buds_address,
+                    adv_id,
+                    &tx,
+                )
+                .await
             {
-                if last == Some(connected) {
-                    continue;
-                }
-                last = Some(connected);
-                if !report_buds_observation(Some(&adapter), buds_address, adv_id, connected, &tx)
-                    .await
-                {
-                    return;
-                }
+                return;
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
+}
+
+/// Builds the BlueZ device object path for the Buds' BR/EDR bearer.
+fn bredr_bearer_path(adapter_name: &str, buds_address: bluer::Address) -> String {
+    format!(
+        "/org/bluez/{}/dev_{}",
+        adapter_name,
+        buds_address.to_string().replace(':', "_")
+    )
+}
+
+/// Reports an ownership change once to the coordinator observation channel.
+async fn publish_buds_observation(
+    connected: bool,
+    last: &mut Option<bool>,
+    adapter: Option<&Arc<Adapter>>,
+    buds_address: bluer::Address,
+    adv_id: u16,
+    tx: &mpsc::Sender<BudsObservation>,
+) -> bool {
+    if *last == Some(connected) {
+        return true;
+    }
+    *last = Some(connected);
+    report_buds_observation(adapter, buds_address, adv_id, connected, tx).await
 }
 
 async fn report_buds_observation(
@@ -1994,6 +2075,15 @@ fn profile_ownership_from_read(
             ProfileOwnershipObservation::from_observations(true, false, false)
         }
     }
+}
+
+/// A proxy for the Buds' BR/EDR bearer, when this BlueZ exposes one.
+async fn bredr_bearer_proxy(bus: &zbus::Connection, path: &str) -> Option<zbus::Proxy<'static>> {
+    let proxy = zbus::Proxy::new(bus, "org.bluez", path.to_owned(), "org.bluez.Bearer.BREDR1")
+        .await
+        .ok()?;
+    proxy.get_property::<bool>("Connected").await.ok()?;
+    Some(proxy)
 }
 
 /// Reads the Buds connection and actual BlueZ audio-profile ownership.
@@ -3687,5 +3777,82 @@ mod tests {
         );
 
         let _ = read_local_wifi_bssid().await;
+    }
+
+    const OWNERSHIP_BUDS: bluer::Address =
+        bluer::Address::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+    const OWNERSHIP_RECORD: ble::BudsAdRecord = ble::BudsAdRecord {
+        adv_id: 0x1234,
+        flags: ble::BUDS_AD_FLAGS_CONNECTED,
+    };
+
+    #[tokio::test]
+    async fn ownership_is_published_once_per_change() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut last = None;
+
+        for connected in [true, true, false, false] {
+            assert!(
+                publish_buds_observation(connected, &mut last, None, OWNERSHIP_BUDS, 0x1234, &tx,)
+                    .await
+            );
+        }
+        drop(tx);
+
+        let connected = rx.recv().await.expect("connected observation");
+        assert!(connected.connected);
+        assert_eq!(connected.record, Some(OWNERSHIP_RECORD));
+        assert_eq!(connected.profile, ProfileOwnershipObservation::none());
+        let disconnected = rx.recv().await.expect("disconnected observation");
+        assert!(!disconnected.connected);
+        assert_eq!(disconnected.record, None);
+        assert_eq!(disconnected.profile, ProfileOwnershipObservation::none());
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn losing_buds_starts_dwell_and_requests_pause() {
+        let now = Instant::now();
+        let mut coordinator = test_coordinator();
+        coordinator.observe_buds_connection(
+            true,
+            Some(OWNERSHIP_RECORD),
+            "bluez-bredr-bearer",
+            now,
+        );
+        let effects = coordinator.observe_buds_connection(false, None, "bluez-bredr-bearer", now);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, CoordinatorEffect::PauseLocalPlayback))
+        );
+        assert!(!coordinator.may_request(now, handoff::SwitchReason::Media));
+    }
+
+    #[tokio::test]
+    async fn a_closed_observation_channel_stops_the_watcher() {
+        let (tx, rx) = mpsc::channel(8);
+        drop(rx);
+        let mut last = None;
+
+        assert!(
+            !publish_buds_observation(true, &mut last, None, OWNERSHIP_BUDS, 0x1234, &tx).await
+        );
+    }
+
+    #[test]
+    fn bredr_bearer_path_uses_the_bluez_device_object() {
+        assert_eq!(
+            bredr_bearer_path("hci0", OWNERSHIP_BUDS),
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_bredr_bearer_proxy_falls_back_to_none() {
+        if let Ok(bus) = zbus::Connection::system().await {
+            let path = bredr_bearer_path("hci0", OWNERSHIP_BUDS);
+            assert!(bredr_bearer_proxy(&bus, &path).await.is_none());
+        }
     }
 }

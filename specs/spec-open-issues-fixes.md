@@ -90,7 +90,7 @@ The coordinator SHALL skip acquisition while Linux holds the Buds audio profile,
 - **GIVEN** BR/EDR bearer ownership is tracked by the handoff path
 - **WHEN** acquisition or release runs
 - **THEN** ownership direction stays consistent with the existing BR/EDR bearer model
-- **AND** the coordinator adds no second, competing record of bearer ownership (open PR #20 owns the BR/EDR direction itself)
+- **AND** the coordinator adds no second, competing record of bearer ownership (the merged PR #20 BR/EDR bearer direction feeds the ownership observation)
 
 ### Requirement: Pending exchange lifecycle
 
