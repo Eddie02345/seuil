@@ -1262,7 +1262,7 @@ async fn local_oversize_legacy_payload_is_never_submitted() {
     assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
     let text = logs.text().to_ascii_lowercase();
     assert!(
-        text.contains(&FallbackReason::ExtendedRejected.as_str()),
+        text.contains(FallbackReason::ExtendedRejected.as_str()),
         "extended local rejection must record the extended_rejected reason: {text}"
     );
 }
@@ -1993,7 +1993,7 @@ async fn extended_capability_rejection_falls_back_with_extended_reason() {
 
     let text = logs.text().to_ascii_lowercase();
     assert!(
-        text.contains(&FallbackReason::ExtendedRejected.as_str()),
+        text.contains(FallbackReason::ExtendedRejected.as_str()),
         "fallback warning must record extended_rejected: {text}"
     );
 }
