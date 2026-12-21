@@ -1,0 +1,1564 @@
+//! Capability-aware BLE advertisement budgets, carrier selection, and
+//! registration supervision.
+//!
+//! [FR-042] Legacy advertising data must stay within 31 bytes total including
+//! Flags AD and manufacturer AD overhead, and a legacy manufacturer payload
+//! must stay within 24 bytes with Flags present. Scan response data omits Flags
+//! AD and its manufacturer AD entry must stay within 31 bytes.
+//! [FR-043] Carrier order is extended advertising, then BlueZ scan response,
+//! then the 22-byte base payload with a warning. Experimental
+//! `ScanResponseManufacturerData` and `SecondaryChannel` properties are used
+//! only when the support-confirmation predicate confirms them.
+//! [FR-044] Backoff retries apply only to transient registration collisions;
+//! payload-size, capability, and unknown rejections advance carriers without a
+//! retry loop, and adapter-not-ready reports failure without advancing.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Mutex;
+use tracing::{debug, error, info, warn};
+
+use crate::auth::ble_keys::BleKeyDerivation;
+use crate::protocol::{AudioState, SAMSUNG_COMPANY_ID};
+
+use super::{
+    AdvUpdate, BudsAdRecord, DEFAULT_COC, DEVICE_KIND_PHONE, build_mcf_advertisement_with_account,
+    build_mcf_base_advertisement_with_account,
+};
+
+/// Legacy advertising data limit including Flags AD and manufacturer AD header.
+pub const LEGACY_ADV_MAX_LEN: usize = 31;
+/// Single legacy manufacturer-data payload limit when Flags AD is present.
+pub const LEGACY_MANUFACTURER_PAYLOAD_MAX_LEN: usize = 24;
+/// Scan response data limit; Flags AD is omitted.
+pub const SCAN_RESPONSE_MAX_LEN: usize = 31;
+/// Flags AD structure length (`02 01 06`).
+pub const FLAGS_AD_LEN: usize = 3;
+/// Manufacturer AD header: length, type, 2-byte company id.
+pub const MANUFACTURER_AD_HEADER_LEN: usize = 4;
+/// Length of the 22-byte Samsung MCF base manufacturer payload.
+#[allow(dead_code)] // Public budget constant used by tests and diagnostics.
+pub const BASE_PAYLOAD_LEN: usize = 22;
+/// Length of the 26-byte full Samsung MCF payload including the type-3 record.
+pub const FULL_PAYLOAD_LEN: usize = 26;
+/// Minimum scan response entry length for the full 26-byte payload.
+pub const SCAN_RESPONSE_FULL_ENTRY_LEN: usize = MANUFACTURER_AD_HEADER_LEN + FULL_PAYLOAD_LEN;
+
+/// BlueZ error names classified by the retry-scope contract. [FR-044]
+pub const ERR_ALREADY_EXISTS: &str = "org.bluez.Error.AlreadyExists";
+pub const ERR_IN_PROGRESS: &str = "org.bluez.Error.InProgress";
+pub const ERR_INVALID_ARGUMENTS: &str = "org.bluez.Error.InvalidArguments";
+pub const ERR_DBUS_INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
+pub const ERR_NOT_SUPPORTED: &str = "org.bluez.Error.NotSupported";
+pub const ERR_NOT_PERMITTED: &str = "org.bluez.Error.NotPermitted";
+pub const ERR_NOT_READY: &str = "org.bluez.Error.NotReady";
+
+/// BlueZ advertising manager D-Bus interface on the adapter object. [FR-042]
+pub const LE_ADVERTISING_MANAGER_INTERFACE: &str = "org.bluez.LEAdvertisingManager1";
+
+/// BlueZ adapter object path (`/org/bluez/hciN`) that owns the advertising
+/// manager interface. [FR-042]
+pub fn advertising_manager_path(adapter_name: &str) -> String {
+    format!("/org/bluez/{adapter_name}")
+}
+
+/// Experimental `org.bluez.LEAdvertisement1` properties. [FR-043]
+pub const SECONDARY_CHANNEL_PROPERTY: &str = "SecondaryChannel";
+pub const SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY: &str = "ScanResponseManufacturerData";
+
+/// Initial delay for transient-collision retries under the existing policy.
+pub const REGISTRATION_BACKOFF_START: Duration = Duration::from_secs(1);
+/// Maximum delay for transient-collision retries.
+pub const REGISTRATION_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Result of reading installed BlueZ interface data for the client
+/// `org.bluez.LEAdvertisement1` interface. [FR-043]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InterfaceProbeResult {
+    /// Installed BlueZ interface data was found and parsed.
+    Confirmed,
+    /// No readable installed interface data exists, so support is unconfirmed.
+    #[default]
+    Unconfirmed,
+}
+
+/// BlueZ adapter advertising capabilities probed before registration.
+///
+/// [FR-042] The BlueZ version and installed interface data feed the explicit
+/// support-confirmation predicate for the experimental properties. BlueZ 5.83
+/// availability remains `[NEEDS VALIDATION]`; unconfirmed support treats the
+/// experimental carrier as unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SupportedCapabilities {
+    pub max_adv_len: u8,
+    pub max_scn_rsp_len: u8,
+    pub supported_secondary_channels: Vec<String>,
+    pub bluez_version: Option<String>,
+    pub interface_probe: InterfaceProbeResult,
+    pub interface_properties: Vec<String>,
+}
+
+/// Recorded capability profile used for carrier selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityProfile {
+    pub capabilities: SupportedCapabilities,
+    pub query_succeeded: bool,
+    pub secondary_channel_confirmed: bool,
+    pub scan_response_manufacturer_data_confirmed: bool,
+    pub extended_advertising_available: bool,
+    pub scan_response_available: bool,
+}
+
+impl CapabilityProfile {
+    /// Conservative profile used when the capability query fails. [NFR-011]
+    pub fn conservative() -> Self {
+        Self {
+            capabilities: SupportedCapabilities {
+                max_adv_len: LEGACY_ADV_MAX_LEN as u8,
+                max_scn_rsp_len: 0,
+                supported_secondary_channels: Vec::new(),
+                bluez_version: None,
+                interface_probe: InterfaceProbeResult::Unconfirmed,
+                interface_properties: Vec::new(),
+            },
+            query_succeeded: false,
+            secondary_channel_confirmed: false,
+            scan_response_manufacturer_data_confirmed: false,
+            extended_advertising_available: false,
+            scan_response_available: false,
+        }
+    }
+
+    /// Build a profile from a successful capability query. [FR-042][FR-043]
+    pub fn from_capabilities(capabilities: SupportedCapabilities) -> Self {
+        let secondary_channel_confirmed =
+            confirm_experimental_property(&capabilities, SECONDARY_CHANNEL_PROPERTY);
+        let scan_response_manufacturer_data_confirmed =
+            confirm_experimental_property(&capabilities, SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY);
+        let extended_advertising_available = (capabilities.max_adv_len as usize)
+            > LEGACY_ADV_MAX_LEN
+            && !capabilities.supported_secondary_channels.is_empty()
+            && secondary_channel_confirmed;
+        let scan_response_available = (capabilities.max_scn_rsp_len as usize)
+            >= SCAN_RESPONSE_FULL_ENTRY_LEN
+            && scan_response_manufacturer_data_confirmed;
+        Self {
+            capabilities,
+            query_succeeded: true,
+            secondary_channel_confirmed,
+            scan_response_manufacturer_data_confirmed,
+            extended_advertising_available,
+            scan_response_available,
+        }
+    }
+}
+
+/// Parse a BlueZ version string such as `5.83` or `5.83.1`.
+pub fn parse_bluez_version(version: &str) -> Option<(u16, u16)> {
+    let token = version.split_whitespace().last()?;
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Explicit support-confirmation predicate for experimental properties.
+///
+/// [FR-043] Confirmation requires both a parsed BlueZ version at or above the
+/// 5.83 compatibility baseline and the installed interface data listing the
+/// property. D-Bus acceptance of a property is not confirmation.
+pub fn confirm_experimental_property(capabilities: &SupportedCapabilities, property: &str) -> bool {
+    let version_confirmed = capabilities
+        .bluez_version
+        .as_deref()
+        .and_then(parse_bluez_version)
+        .is_some_and(|(major, minor)| (major, minor) >= (5, 83));
+    let interface_confirmed = capabilities.interface_probe == InterfaceProbeResult::Confirmed
+        && capabilities
+            .interface_properties
+            .iter()
+            .any(|candidate| candidate == property);
+    version_confirmed && interface_confirmed
+}
+
+/// Byte usage for a candidate advertisement.
+#[allow(dead_code)] // Public budget result fields are read by tests and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetUsage {
+    pub payload_bytes: usize,
+    pub total_bytes: usize,
+    pub limit_bytes: usize,
+}
+
+/// Local budget rejection recorded before any BlueZ submission. [FR-042]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetRejection {
+    pub carrier: AdvertisementCarrier,
+    pub budget: &'static str,
+    pub payload_bytes: usize,
+    pub required_bytes: usize,
+    pub limit_bytes: usize,
+}
+
+impl fmt::Display for BudgetRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "carrier={} budget={} required={} limit={} payload_bytes={}",
+            self.carrier, self.budget, self.required_bytes, self.limit_bytes, self.payload_bytes
+        )
+    }
+}
+
+/// Total legacy advertising bytes for a manufacturer payload with Flags AD.
+pub fn legacy_advertising_total_len(manufacturer_payload_len: usize) -> usize {
+    FLAGS_AD_LEN + MANUFACTURER_AD_HEADER_LEN + manufacturer_payload_len
+}
+
+/// Scan response manufacturer AD entry length; Flags AD is omitted.
+pub fn scan_response_entry_len(manufacturer_payload_len: usize) -> usize {
+    MANUFACTURER_AD_HEADER_LEN + manufacturer_payload_len
+}
+
+/// Validate a legacy manufacturer payload against the 24-byte payload and
+/// 31-byte total budgets. Exact boundaries are accepted. [FR-042]
+pub fn validate_legacy_manufacturer_payload(
+    carrier: AdvertisementCarrier,
+    payload_len: usize,
+) -> Result<BudgetUsage, BudgetRejection> {
+    let total_bytes = legacy_advertising_total_len(payload_len);
+    if payload_len > LEGACY_MANUFACTURER_PAYLOAD_MAX_LEN {
+        return Err(BudgetRejection {
+            carrier,
+            budget: "legacy_manufacturer_payload",
+            payload_bytes: payload_len,
+            required_bytes: payload_len,
+            limit_bytes: LEGACY_MANUFACTURER_PAYLOAD_MAX_LEN,
+        });
+    }
+    if total_bytes > LEGACY_ADV_MAX_LEN {
+        return Err(BudgetRejection {
+            carrier,
+            budget: "legacy_total",
+            payload_bytes: payload_len,
+            required_bytes: total_bytes,
+            limit_bytes: LEGACY_ADV_MAX_LEN,
+        });
+    }
+    Ok(BudgetUsage {
+        payload_bytes: payload_len,
+        total_bytes,
+        limit_bytes: LEGACY_ADV_MAX_LEN,
+    })
+}
+
+/// Validate a scan response manufacturer payload against the 31-byte entry
+/// budget. Flags AD is omitted from scan response data. [FR-042]
+pub fn validate_scan_response_manufacturer_payload(
+    carrier: AdvertisementCarrier,
+    payload_len: usize,
+) -> Result<BudgetUsage, BudgetRejection> {
+    let total_bytes = scan_response_entry_len(payload_len);
+    if total_bytes > SCAN_RESPONSE_MAX_LEN {
+        return Err(BudgetRejection {
+            carrier,
+            budget: "scan_response_entry",
+            payload_bytes: payload_len,
+            required_bytes: total_bytes,
+            limit_bytes: SCAN_RESPONSE_MAX_LEN,
+        });
+    }
+    Ok(BudgetUsage {
+        payload_bytes: payload_len,
+        total_bytes,
+        limit_bytes: SCAN_RESPONSE_MAX_LEN,
+    })
+}
+
+/// Validate an extended advertising candidate against the reported maximum.
+pub fn validate_extended_manufacturer_payload(
+    carrier: AdvertisementCarrier,
+    payload_len: usize,
+    max_adv_len: u8,
+) -> Result<BudgetUsage, BudgetRejection> {
+    let required_bytes = legacy_advertising_total_len(payload_len);
+    if required_bytes > max_adv_len as usize {
+        return Err(BudgetRejection {
+            carrier,
+            budget: "extended_data",
+            payload_bytes: payload_len,
+            required_bytes,
+            limit_bytes: max_adv_len as usize,
+        });
+    }
+    Ok(BudgetUsage {
+        payload_bytes: payload_len,
+        total_bytes: required_bytes,
+        limit_bytes: max_adv_len as usize,
+    })
+}
+
+/// Advertisement carrier selected in FR-043 order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AdvertisementCarrier {
+    Extended,
+    ScanResponse,
+    LegacyBase,
+    BaseFallback,
+}
+
+impl AdvertisementCarrier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Extended => "extended",
+            Self::ScanResponse => "scan_response",
+            Self::LegacyBase => "legacy_base",
+            Self::BaseFallback => "base_fallback",
+        }
+    }
+}
+
+impl fmt::Display for AdvertisementCarrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reason recorded for a base-payload fallback. [FR-043]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackReason {
+    CapabilityQueryFailed,
+    ScanResponseUnsupported,
+    ScanResponseSupportUnconfirmed,
+    ScanResponseRejected,
+    ExtendedRejected,
+}
+
+impl FallbackReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CapabilityQueryFailed => "capability_query_failed",
+            Self::ScanResponseUnsupported => "scan_response_unsupported",
+            Self::ScanResponseSupportUnconfirmed => {
+                "experimental_scan_response_manufacturer_data_unavailable"
+            }
+            Self::ScanResponseRejected => "scan_response_rejected",
+            Self::ExtendedRejected => "extended_rejected",
+        }
+    }
+}
+
+impl fmt::Display for FallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome class for a D-Bus registration result. [FR-044]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionClass {
+    TransientCollision,
+    PayloadSizeRejected,
+    CapabilityRejected,
+    AdapterNotReady,
+    Unknown,
+}
+
+impl RejectionClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TransientCollision => "transient_collision",
+            Self::PayloadSizeRejected => "payload_size_rejected",
+            Self::CapabilityRejected => "capability_rejected",
+            Self::AdapterNotReady => "adapter_not_ready",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for RejectionClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Classify a BlueZ/D-Bus registration error by name and candidate context.
+///
+/// [FR-044] Only the D-Bus error name and whether the candidate carries
+/// experimental properties are used; error message text is never inspected.
+pub fn classify_registration_error(
+    error_name: Option<&str>,
+    has_experimental_properties: bool,
+) -> RejectionClass {
+    match error_name {
+        Some(ERR_ALREADY_EXISTS | ERR_IN_PROGRESS) => RejectionClass::TransientCollision,
+        Some(ERR_NOT_READY) => RejectionClass::AdapterNotReady,
+        Some(ERR_NOT_SUPPORTED | ERR_NOT_PERMITTED) => RejectionClass::CapabilityRejected,
+        Some(ERR_INVALID_ARGUMENTS) => {
+            if has_experimental_properties {
+                RejectionClass::CapabilityRejected
+            } else {
+                RejectionClass::PayloadSizeRejected
+            }
+        }
+        Some(ERR_DBUS_INVALID_ARGS) if has_experimental_properties => {
+            RejectionClass::CapabilityRejected
+        }
+        _ => RejectionClass::Unknown,
+    }
+}
+
+/// Candidate advertisement submitted through the backend boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvertisementCandidate {
+    pub carrier: AdvertisementCarrier,
+    /// Advertising-data manufacturer payload (legacy base or extended full).
+    pub manufacturer_data: Vec<u8>,
+    /// Scan-response manufacturer payload when the carrier is scan response.
+    pub scan_response_manufacturer_data: Option<Vec<u8>>,
+    /// Secondary channel when the carrier is extended advertising.
+    pub secondary_channel: Option<String>,
+}
+
+impl AdvertisementCandidate {
+    /// Whether the carrier uses an experimental `LEAdvertisement1` property.
+    pub fn has_experimental_properties(&self) -> bool {
+        self.scan_response_manufacturer_data.is_some() || self.secondary_channel.is_some()
+    }
+
+    /// Validate the candidate against the byte budgets before submission.
+    pub fn validate(&self, max_adv_len: u8) -> Result<(), BudgetRejection> {
+        match self.carrier {
+            AdvertisementCarrier::Extended => validate_extended_manufacturer_payload(
+                self.carrier,
+                self.manufacturer_data.len(),
+                max_adv_len,
+            )
+            .map(|_| ()),
+            AdvertisementCarrier::ScanResponse => {
+                validate_legacy_manufacturer_payload(self.carrier, self.manufacturer_data.len())?;
+                let scan_payload = self
+                    .scan_response_manufacturer_data
+                    .as_ref()
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                validate_scan_response_manufacturer_payload(self.carrier, scan_payload).map(|_| ())
+            }
+            AdvertisementCarrier::LegacyBase | AdvertisementCarrier::BaseFallback => {
+                validate_legacy_manufacturer_payload(self.carrier, self.manufacturer_data.len())
+                    .map(|_| ())
+            }
+        }
+    }
+}
+
+/// Error returned by the BlueZ registration boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrationError {
+    /// D-Bus error name only; error message text is never carried.
+    pub error_name: Option<String>,
+}
+
+impl RegistrationError {
+    pub fn named(error_name: impl Into<String>) -> Self {
+        Self {
+            error_name: Some(error_name.into()),
+        }
+    }
+
+    pub fn unknown() -> Self {
+        Self { error_name: None }
+    }
+}
+
+impl fmt::Display for RegistrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.error_name.as_deref().unwrap_or("unknown"))
+    }
+}
+
+/// Error returned by the capability query boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityQueryError {
+    pub error_name: String,
+}
+
+impl CapabilityQueryError {
+    pub fn new(error_name: impl Into<String>) -> Self {
+        Self {
+            error_name: error_name.into(),
+        }
+    }
+}
+
+impl fmt::Display for CapabilityQueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.error_name)
+    }
+}
+
+/// BlueZ advertisement backend seam. [FR-042][FR-043]
+#[async_trait::async_trait]
+pub trait AdvertisementBackend: Send + Sync {
+    /// Query `org.bluez.LEAdvertisingManager1` on `/org/bluez/hciN`.
+    async fn query_capabilities(&self) -> Result<SupportedCapabilities, CapabilityQueryError>;
+
+    /// Register the candidate advertisement, replacing any active registration.
+    async fn register(&self, candidate: &AdvertisementCandidate) -> Result<(), RegistrationError>;
+
+    /// Unregister the active advertisement, when any.
+    async fn unregister(&self) -> Result<(), RegistrationError>;
+}
+
+/// Typed advertiser task exit propagated to the lifecycle supervisor. [FR-044]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdvertiserExit {
+    /// Adapter reported `org.bluez.Error.NotReady`; wait for power-on.
+    AdapterNotReady { carrier: AdvertisementCarrier },
+    /// Carrier order exhausted or a registration was rejected without recovery.
+    RegistrationFailed {
+        carrier: AdvertisementCarrier,
+        class: RejectionClass,
+    },
+    /// The task could not start, for example the account hint was unavailable.
+    StartupFailed { reason: &'static str },
+}
+
+impl fmt::Display for AdvertiserExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AdapterNotReady { carrier } => {
+                write!(f, "adapter not ready while registering carrier {carrier}")
+            }
+            Self::RegistrationFailed { carrier, class } => {
+                write!(f, "registration failed on carrier {carrier} ({class})")
+            }
+            Self::StartupFailed { reason } => write!(f, "advertiser startup failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for AdvertiserExit {}
+
+/// Power lifecycle event fed to the advertiser supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerEvent {
+    Resume,
+    PoweredOn,
+    Reacquired,
+}
+
+/// Action returned by the pure advertiser supervisor state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupervisorAction {
+    Restart,
+    WaitForPowerOn,
+    None,
+}
+
+/// Pure state machine deciding whether to respawn the advertiser task.
+///
+/// [FR-044] Adapter-not-ready exits wait for the next power event instead of
+/// respawning immediately; the next `Resume`, `PoweredOn`, or adapter
+/// re-acquisition returns `Restart`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdvertiserSupervisor {
+    waiting_for_power_on: bool,
+}
+
+impl AdvertiserSupervisor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_waiting_for_power_on(&self) -> bool {
+        self.waiting_for_power_on
+    }
+
+    pub fn on_advertiser_exit(&mut self, exit: AdvertiserExit) -> SupervisorAction {
+        match exit {
+            AdvertiserExit::AdapterNotReady { .. } => {
+                self.waiting_for_power_on = true;
+                SupervisorAction::WaitForPowerOn
+            }
+            AdvertiserExit::RegistrationFailed { .. } | AdvertiserExit::StartupFailed { .. } => {
+                SupervisorAction::None
+            }
+        }
+    }
+
+    pub fn on_power_event(&mut self, _event: PowerEvent) -> SupervisorAction {
+        if self.waiting_for_power_on {
+            self.waiting_for_power_on = false;
+            SupervisorAction::Restart
+        } else {
+            SupervisorAction::None
+        }
+    }
+}
+
+/// Carrier order for the given profile. [FR-043]
+pub fn carrier_order(
+    profile: &CapabilityProfile,
+    has_full_payload: bool,
+) -> Vec<AdvertisementCarrier> {
+    if !has_full_payload {
+        return vec![AdvertisementCarrier::LegacyBase];
+    }
+    let mut order = Vec::new();
+    if profile.extended_advertising_available {
+        order.push(AdvertisementCarrier::Extended);
+    }
+    if profile.scan_response_available {
+        order.push(AdvertisementCarrier::ScanResponse);
+    }
+    order.push(AdvertisementCarrier::BaseFallback);
+    order
+}
+
+fn initial_fallback_reason(profile: &CapabilityProfile) -> FallbackReason {
+    if !profile.query_succeeded {
+        return FallbackReason::CapabilityQueryFailed;
+    }
+    if (profile.capabilities.max_scn_rsp_len as usize) < SCAN_RESPONSE_FULL_ENTRY_LEN {
+        return FallbackReason::ScanResponseUnsupported;
+    }
+    FallbackReason::ScanResponseSupportUnconfirmed
+}
+
+fn fallback_reason(
+    profile: &CapabilityProfile,
+    previous_rejection: Option<(AdvertisementCarrier, RejectionClass)>,
+) -> FallbackReason {
+    match previous_rejection {
+        Some((AdvertisementCarrier::ScanResponse, _)) => FallbackReason::ScanResponseRejected,
+        Some((AdvertisementCarrier::Extended, _)) => FallbackReason::ExtendedRejected,
+        _ => initial_fallback_reason(profile),
+    }
+}
+
+fn selection_reason(
+    carrier: AdvertisementCarrier,
+    profile: &CapabilityProfile,
+    previous_rejection: Option<(AdvertisementCarrier, RejectionClass)>,
+) -> String {
+    match carrier {
+        AdvertisementCarrier::Extended => "extended_advertising_confirmed".to_owned(),
+        AdvertisementCarrier::ScanResponse => {
+            if previous_rejection.is_some() {
+                "scan_response_after_rejection".to_owned()
+            } else {
+                "scan_response_confirmed".to_owned()
+            }
+        }
+        AdvertisementCarrier::LegacyBase => "base_payload_without_full_record".to_owned(),
+        AdvertisementCarrier::BaseFallback => fallback_reason(profile, previous_rejection)
+            .as_str()
+            .to_owned(),
+    }
+}
+
+fn build_candidate(
+    carrier: AdvertisementCarrier,
+    profile: &CapabilityProfile,
+    base_payload: &[u8],
+    full_payload: Option<&[u8]>,
+) -> Result<AdvertisementCandidate, BudgetRejection> {
+    match carrier {
+        AdvertisementCarrier::Extended => {
+            let payload = full_payload.unwrap_or(base_payload);
+            let secondary_channel = profile
+                .capabilities
+                .supported_secondary_channels
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "1M".to_owned());
+            let candidate = AdvertisementCandidate {
+                carrier,
+                manufacturer_data: payload.to_vec(),
+                scan_response_manufacturer_data: None,
+                secondary_channel: Some(secondary_channel),
+            };
+            candidate
+                .validate(profile.capabilities.max_adv_len)
+                .map(|()| candidate)
+        }
+        AdvertisementCarrier::ScanResponse => {
+            let scan_payload = full_payload.unwrap_or(base_payload);
+            let candidate = AdvertisementCandidate {
+                carrier,
+                manufacturer_data: base_payload.to_vec(),
+                scan_response_manufacturer_data: Some(scan_payload.to_vec()),
+                secondary_channel: None,
+            };
+            candidate
+                .validate(profile.capabilities.max_adv_len)
+                .map(|()| candidate)
+        }
+        AdvertisementCarrier::LegacyBase | AdvertisementCarrier::BaseFallback => {
+            let candidate = AdvertisementCandidate {
+                carrier,
+                manufacturer_data: base_payload.to_vec(),
+                scan_response_manufacturer_data: None,
+                secondary_channel: None,
+            };
+            candidate
+                .validate(profile.capabilities.max_adv_len)
+                .map(|()| candidate)
+        }
+    }
+}
+
+/// Query capabilities and record the conservative profile on failure. [FR-042]
+pub async fn query_capability_profile<B: AdvertisementBackend>(backend: &B) -> CapabilityProfile {
+    match backend.query_capabilities().await {
+        Ok(capabilities) => {
+            let profile = CapabilityProfile::from_capabilities(capabilities);
+            info!(
+                event = "advertisement.capability",
+                query_succeeded = true,
+                max_adv_len = profile.capabilities.max_adv_len,
+                max_scn_rsp_len = profile.capabilities.max_scn_rsp_len,
+                secondary_channels = profile.capabilities.supported_secondary_channels.len(),
+                secondary_channel_confirmed = profile.secondary_channel_confirmed,
+                scan_response_manufacturer_data_confirmed =
+                    profile.scan_response_manufacturer_data_confirmed,
+                interface_probe = ?profile.capabilities.interface_probe,
+                extended_available = profile.extended_advertising_available,
+                scan_response_available = profile.scan_response_available,
+                "Queried BlueZ advertising capabilities"
+            );
+            profile
+        }
+        Err(error) => {
+            let profile = CapabilityProfile::conservative();
+            warn!(
+                event = "advertisement.capability",
+                query_succeeded = false,
+                error_name = %error.error_name,
+                interface_probe = ?InterfaceProbeResult::Unconfirmed,
+                extended_available = false,
+                scan_response_available = false,
+                "Capability query failed; using conservative advertisement profile"
+            );
+            profile
+        }
+    }
+}
+
+/// Register the advertisement for the current account state.
+pub async fn register_account_state<B: AdvertisementBackend>(
+    backend: &B,
+    profile: &CapabilityProfile,
+    key_derivation: &BleKeyDerivation,
+    audio_state: AudioState,
+    bt_address: [u8; 6],
+    buds: Option<BudsAdRecord>,
+) -> Result<AdvertisementCarrier, AdvertiserExit> {
+    let base_payload = build_mcf_base_advertisement_with_account(
+        DEVICE_KIND_PHONE,
+        audio_state,
+        key_derivation,
+        bt_address,
+        DEFAULT_COC,
+    );
+    let full_payload = buds.map(|record| {
+        build_mcf_advertisement_with_account(
+            DEVICE_KIND_PHONE,
+            audio_state,
+            key_derivation,
+            bt_address,
+            DEFAULT_COC,
+            Some(record),
+        )
+    });
+    register_candidates(backend, profile, base_payload, full_payload).await
+}
+
+/// Select and register a carrier, advancing on deterministic rejections.
+///
+/// [FR-043][FR-044] Transient collisions retry with backoff on the same
+/// carrier. Payload-size, capability, and unknown rejections advance to the
+/// next untried carrier without a backoff loop; unknown advances at most once.
+/// Adapter-not-ready returns without advancing or retrying.
+pub async fn register_candidates<B: AdvertisementBackend>(
+    backend: &B,
+    profile: &CapabilityProfile,
+    base_payload: Vec<u8>,
+    full_payload: Option<Vec<u8>>,
+) -> Result<AdvertisementCarrier, AdvertiserExit> {
+    let has_full_payload = full_payload.is_some();
+    let order = carrier_order(profile, has_full_payload);
+    let mut index = 0usize;
+    let mut unknown_advanced = false;
+    let mut previous_rejection: Option<(AdvertisementCarrier, RejectionClass)> = None;
+
+    while index < order.len() {
+        let carrier = order[index];
+        let selection_reason = selection_reason(carrier, profile, previous_rejection);
+        info!(
+            event = "advertisement.carrier.selected",
+            carrier = %carrier,
+            reason = %selection_reason,
+            full_payload = has_full_payload,
+            "Selected BLE advertisement carrier"
+        );
+
+        if carrier == AdvertisementCarrier::BaseFallback {
+            let reason = fallback_reason(profile, previous_rejection);
+            let payload_bytes = base_payload.len();
+            warn!(
+                event = "advertisement.fallback",
+                carrier = %carrier,
+                reason = %reason,
+                payload_bytes = payload_bytes,
+                legacy_total_bytes = legacy_advertising_total_len(payload_bytes),
+                legacy_total_limit = LEGACY_ADV_MAX_LEN,
+                manufacturer_payload_limit = LEGACY_MANUFACTURER_PAYLOAD_MAX_LEN,
+                "Using base-payload fallback for BLE advertisement"
+            );
+        }
+
+        let candidate =
+            match build_candidate(carrier, profile, &base_payload, full_payload.as_deref()) {
+                Ok(candidate) => candidate,
+                Err(rejection) => {
+                    let class = RejectionClass::PayloadSizeRejected;
+                    warn!(
+                        event = "advertisement.registration",
+                        carrier = %carrier,
+                        outcome = %class,
+                        dbus_error = "none",
+                        budget = rejection.budget,
+                        payload_bytes = rejection.payload_bytes,
+                        required_bytes = rejection.required_bytes,
+                        limit_bytes = rejection.limit_bytes,
+                        budget_status = "oversize_rejected_locally",
+                        "BLE advertisement candidate rejected locally before BlueZ submission"
+                    );
+                    previous_rejection = Some((carrier, class));
+                    if index + 1 >= order.len() {
+                        error!(
+                            event = "advertisement.registration",
+                            carrier = %carrier,
+                            outcome = %class,
+                            dbus_error = "none",
+                            budget = rejection.budget,
+                            payload_bytes = rejection.payload_bytes,
+                            required_bytes = rejection.required_bytes,
+                            limit_bytes = rejection.limit_bytes,
+                            budget_status = "oversize_rejected_locally",
+                            "BLE advertisement registration failed with no remaining carriers"
+                        );
+                        return Err(AdvertiserExit::RegistrationFailed { carrier, class });
+                    }
+                    index += 1;
+                    continue;
+                }
+            };
+
+        let mut delay = REGISTRATION_BACKOFF_START;
+        let mut accepted = false;
+        let mut rejected: Option<RejectionClass> = None;
+        let experimental = candidate.has_experimental_properties();
+
+        loop {
+            match backend.register(&candidate).await {
+                Ok(()) => {
+                    info!(
+                        event = "advertisement.registration",
+                        carrier = %carrier,
+                        outcome = "accepted",
+                        dbus_error = "none",
+                        budget_status = "within_limits",
+                        "BLE advertisement registration accepted"
+                    );
+                    accepted = true;
+                    break;
+                }
+                Err(failure) => {
+                    let error_name = failure.error_name.as_deref();
+                    let class = classify_registration_error(error_name, experimental);
+                    match class {
+                        RejectionClass::TransientCollision => {
+                            warn!(
+                                event = "advertisement.registration",
+                                carrier = %carrier,
+                                outcome = %class,
+                                dbus_error = error_name.unwrap_or("unknown"),
+                                budget_status = "within_limits",
+                                retry_delay_ms = delay.as_millis() as u64,
+                                "BLE advertisement registration collided transiently; retrying with backoff"
+                            );
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(REGISTRATION_BACKOFF_MAX);
+                            continue;
+                        }
+                        RejectionClass::AdapterNotReady => {
+                            error!(
+                                event = "advertisement.registration",
+                                carrier = %carrier,
+                                outcome = %class,
+                                dbus_error = error_name.unwrap_or("unknown"),
+                                budget_status = "within_limits",
+                                "BLE advertisement registration failed: adapter not ready"
+                            );
+                            return Err(AdvertiserExit::AdapterNotReady { carrier });
+                        }
+                        RejectionClass::PayloadSizeRejected
+                        | RejectionClass::CapabilityRejected
+                        | RejectionClass::Unknown => {
+                            warn!(
+                                event = "advertisement.registration",
+                                carrier = %carrier,
+                                outcome = %class,
+                                dbus_error = error_name.unwrap_or("unknown"),
+                                budget_status = "within_limits",
+                                "BLE advertisement registration rejected"
+                            );
+                            rejected = Some(class);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if accepted {
+            return Ok(carrier);
+        }
+
+        let class = rejected.unwrap_or(RejectionClass::Unknown);
+        previous_rejection = Some((carrier, class));
+        if class == RejectionClass::Unknown {
+            if unknown_advanced {
+                error!(
+                    event = "advertisement.registration",
+                    carrier = %carrier,
+                    outcome = %class,
+                    budget_status = "within_limits",
+                    "BLE advertisement registration failed after unknown error"
+                );
+                return Err(AdvertiserExit::RegistrationFailed { carrier, class });
+            }
+            unknown_advanced = true;
+        }
+        if index + 1 >= order.len() {
+            error!(
+                event = "advertisement.registration",
+                carrier = %carrier,
+                outcome = %class,
+                budget_status = "within_limits",
+                "BLE advertisement registration failed with no remaining carriers"
+            );
+            return Err(AdvertiserExit::RegistrationFailed { carrier, class });
+        }
+        warn!(
+            carrier = %carrier,
+            outcome = %class,
+            next_carrier = %order[index + 1],
+            "Advancing to the next untried BLE advertisement carrier"
+        );
+        index += 1;
+    }
+
+    Err(AdvertiserExit::RegistrationFailed {
+        carrier: AdvertisementCarrier::BaseFallback,
+        class: RejectionClass::Unknown,
+    })
+}
+
+/// Keep an account-bound MCF advertisement in sync with local state.
+///
+/// [FR-042][FR-043][FR-044] Capabilities are queried before the first
+/// registration attempt; rotating or changing state re-registers through the
+/// same backend. Adapter-not-ready and exhausted registration return a typed
+/// exit instead of looping.
+pub async fn advertiser_task<B: AdvertisementBackend>(
+    backend: B,
+    mut key_derivation: BleKeyDerivation,
+    mut update_rx: tokio::sync::mpsc::Receiver<AdvUpdate>,
+) -> Result<(), AdvertiserExit> {
+    let bt_address = super::load_bt_address().map_err(|_| AdvertiserExit::StartupFailed {
+        reason: "bluetooth_address_unavailable",
+    })?;
+    advertiser_loop(&backend, &mut key_derivation, &mut update_rx, bt_address).await
+}
+
+/// Advertiser loop with the Bluetooth address hint supplied by the caller.
+pub async fn advertiser_loop<B: AdvertisementBackend>(
+    backend: &B,
+    key_derivation: &mut BleKeyDerivation,
+    update_rx: &mut tokio::sync::mpsc::Receiver<AdvUpdate>,
+    bt_address: [u8; 6],
+) -> Result<(), AdvertiserExit> {
+    let profile = query_capability_profile(backend).await;
+    let mut audio_state = AudioState::Idle;
+    let mut buds: Option<BudsAdRecord> = None;
+
+    let mut carrier = register_account_state(
+        backend,
+        &profile,
+        key_derivation,
+        audio_state,
+        bt_address,
+        buds,
+    )
+    .await?;
+    info!(?audio_state, %carrier, "BLE advertisement started");
+
+    let rotation_period = Duration::from_secs(43_200);
+    let mut rotation_timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + rotation_period,
+        rotation_period,
+    );
+
+    loop {
+        tokio::select! {
+            _ = rotation_timer.tick() => {
+                let rotated = key_derivation.refresh();
+                if let Err(error) = backend.unregister().await {
+                    debug!("BLE advertisement unregister before rotation failed: {error}");
+                }
+                carrier = register_account_state(
+                    backend,
+                    &profile,
+                    key_derivation,
+                    audio_state,
+                    bt_address,
+                    buds,
+                )
+                .await?;
+                info!(rotated, %carrier, "BLE advertisement rotation refreshed");
+            }
+            next_update = update_rx.recv() => {
+                let Some(next_update) = next_update else {
+                    break;
+                };
+                let rotated = key_derivation.refresh();
+                let changed = match next_update {
+                    AdvUpdate::Audio(next_state) => {
+                        let changed = next_state != audio_state || rotated;
+                        audio_state = next_state;
+                        changed
+                    }
+                    AdvUpdate::Buds(next_buds) => {
+                        let changed = next_buds != buds || rotated;
+                        buds = next_buds;
+                        changed
+                    }
+                };
+                if !changed {
+                    continue;
+                }
+
+                if let Err(error) = backend.unregister().await {
+                    debug!("BLE advertisement unregister before update failed: {error}");
+                }
+                carrier = register_account_state(
+                    backend,
+                    &profile,
+                    key_derivation,
+                    audio_state,
+                    bt_address,
+                    buds,
+                )
+                .await?;
+                info!(?audio_state, ?buds, rotated, %carrier, "BLE advertisement updated");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Production backend using `zbus` for the BlueZ manager and custom
+/// `org.bluez.LEAdvertisement1` object, and `bluer` for legacy base registration.
+pub struct BlueZAdvertisementBackend {
+    adapter: Arc<bluer::Adapter>,
+    adapter_path: String,
+    active: Mutex<Option<ActiveRegistration>>,
+}
+
+enum ActiveRegistration {
+    Legacy(bluer::adv::AdvertisementHandle),
+    CustomExtended {
+        connection: zbus::Connection,
+        path: String,
+    },
+    CustomScanResponse {
+        connection: zbus::Connection,
+        path: String,
+    },
+}
+
+impl BlueZAdvertisementBackend {
+    pub fn new(adapter: Arc<bluer::Adapter>) -> Self {
+        let adapter_path = advertising_manager_path(adapter.name());
+        Self {
+            adapter,
+            adapter_path,
+            active: Mutex::new(None),
+        }
+    }
+
+    pub fn adapter_path(&self) -> &str {
+        &self.adapter_path
+    }
+
+    async fn register_legacy(
+        &self,
+        candidate: &AdvertisementCandidate,
+    ) -> Result<(), RegistrationError> {
+        let mut mfg_map = BTreeMap::new();
+        mfg_map.insert(SAMSUNG_COMPANY_ID, candidate.manufacturer_data.clone());
+        let le_adv = bluer::adv::Advertisement {
+            advertisement_type: bluer::adv::Type::Peripheral,
+            manufacturer_data: mfg_map,
+            ..Default::default()
+        };
+        match self.adapter.advertise(le_adv).await {
+            Ok(handle) => {
+                *self.active.lock().await = Some(ActiveRegistration::Legacy(handle));
+                Ok(())
+            }
+            Err(error) => Err(match bluer_error_name(&error) {
+                Some(name) => RegistrationError::named(name),
+                None => RegistrationError::unknown(),
+            }),
+        }
+    }
+
+    async fn register_extended(
+        &self,
+        candidate: &AdvertisementCandidate,
+    ) -> Result<(), RegistrationError> {
+        let Some(secondary_channel) = candidate.secondary_channel.clone() else {
+            return Err(RegistrationError::unknown());
+        };
+        let connection = zbus::Connection::system()
+            .await
+            .map_err(|error| registration_error_from_zbus(&error))?;
+        let path = next_advertisement_path();
+        connection
+            .object_server()
+            .at(
+                path.as_str(),
+                ExtendedAdvertisement {
+                    manufacturer_data: candidate.manufacturer_data.clone(),
+                    secondary_channel: secondary_channel.clone(),
+                },
+            )
+            .await
+            .map_err(|error| registration_error_from_zbus(&error))?;
+        if let Err(error) = self.call_register(&connection, path.as_str()).await {
+            let _ = connection
+                .object_server()
+                .remove::<ExtendedAdvertisement, _>(path.as_str())
+                .await;
+            return Err(error);
+        }
+        *self.active.lock().await = Some(ActiveRegistration::CustomExtended { connection, path });
+        Ok(())
+    }
+
+    async fn register_scan_response(
+        &self,
+        candidate: &AdvertisementCandidate,
+    ) -> Result<(), RegistrationError> {
+        let Some(scan_response) = candidate.scan_response_manufacturer_data.clone() else {
+            return Err(RegistrationError::unknown());
+        };
+        let connection = zbus::Connection::system()
+            .await
+            .map_err(|error| registration_error_from_zbus(&error))?;
+        let path = next_advertisement_path();
+        connection
+            .object_server()
+            .at(
+                path.as_str(),
+                ScanResponseAdvertisement {
+                    manufacturer_data: candidate.manufacturer_data.clone(),
+                    scan_response_manufacturer_data: scan_response,
+                },
+            )
+            .await
+            .map_err(|error| registration_error_from_zbus(&error))?;
+        if let Err(error) = self.call_register(&connection, path.as_str()).await {
+            let _ = connection
+                .object_server()
+                .remove::<ScanResponseAdvertisement, _>(path.as_str())
+                .await;
+            return Err(error);
+        }
+        *self.active.lock().await =
+            Some(ActiveRegistration::CustomScanResponse { connection, path });
+        Ok(())
+    }
+
+    async fn call_register(
+        &self,
+        connection: &zbus::Connection,
+        path: &str,
+    ) -> Result<(), RegistrationError> {
+        let proxy = zbus::Proxy::new(
+            connection,
+            "org.bluez",
+            self.adapter_path.clone(),
+            LE_ADVERTISING_MANAGER_INTERFACE,
+        )
+        .await
+        .map_err(|error| registration_error_from_zbus(&error))?;
+        let adv_path =
+            zbus::zvariant::ObjectPath::try_from(path).map_err(|_| RegistrationError::unknown())?;
+        let options: HashMap<String, zbus::zvariant::OwnedValue> = HashMap::new();
+        proxy
+            .call_method("RegisterAdvertisement", &(adv_path, options))
+            .await
+            .map_err(|error| registration_error_from_zbus(&error))?;
+        Ok(())
+    }
+
+    async fn call_unregister(
+        &self,
+        connection: &zbus::Connection,
+        path: &str,
+    ) -> Result<(), RegistrationError> {
+        let proxy = zbus::Proxy::new(
+            connection,
+            "org.bluez",
+            self.adapter_path.clone(),
+            LE_ADVERTISING_MANAGER_INTERFACE,
+        )
+        .await
+        .map_err(|error| registration_error_from_zbus(&error))?;
+        let adv_path =
+            zbus::zvariant::ObjectPath::try_from(path).map_err(|_| RegistrationError::unknown())?;
+        proxy
+            .call_method("UnregisterAdvertisement", &(adv_path,))
+            .await
+            .map_err(|error| registration_error_from_zbus(&error))?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AdvertisementBackend for BlueZAdvertisementBackend {
+    async fn query_capabilities(&self) -> Result<SupportedCapabilities, CapabilityQueryError> {
+        debug!(
+            event = "advertisement.capability",
+            adapter_path = %self.adapter_path(),
+            "Probing BlueZ advertising capabilities"
+        );
+        let connection = zbus::Connection::system()
+            .await
+            .map_err(|error| capability_error_from_zbus(&error))?;
+        let proxy = zbus::Proxy::new(
+            &connection,
+            "org.bluez",
+            self.adapter_path.clone(),
+            LE_ADVERTISING_MANAGER_INTERFACE,
+        )
+        .await
+        .map_err(|error| capability_error_from_zbus(&error))?;
+
+        let capabilities: HashMap<String, zbus::zvariant::OwnedValue> = proxy
+            .get_property("SupportedCapabilities")
+            .await
+            .map_err(|error| capability_error_from_zbus(&error))?;
+        let max_adv_len = extract_u8_capability(&capabilities, "MaxAdvLen")?;
+        let max_scn_rsp_len = extract_u8_capability(&capabilities, "MaxScnRspLen")?;
+        let supported_secondary_channels: Vec<String> = proxy
+            .get_property("SupportedSecondaryChannels")
+            .await
+            .map_err(|error| capability_error_from_zbus(&error))?;
+        let bluez_version = probe_bluez_version().await;
+        let interface = probe_installed_le_advertisement_interface().await;
+
+        Ok(SupportedCapabilities {
+            max_adv_len,
+            max_scn_rsp_len,
+            supported_secondary_channels,
+            bluez_version,
+            interface_probe: interface.probe,
+            interface_properties: interface.properties,
+        })
+    }
+
+    async fn register(&self, candidate: &AdvertisementCandidate) -> Result<(), RegistrationError> {
+        let _ = self.unregister().await;
+        match candidate.carrier {
+            AdvertisementCarrier::Extended => self.register_extended(candidate).await,
+            AdvertisementCarrier::ScanResponse => self.register_scan_response(candidate).await,
+            AdvertisementCarrier::LegacyBase | AdvertisementCarrier::BaseFallback => {
+                self.register_legacy(candidate).await
+            }
+        }
+    }
+
+    async fn unregister(&self) -> Result<(), RegistrationError> {
+        let active = self.active.lock().await.take();
+        match active {
+            None => Ok(()),
+            Some(ActiveRegistration::Legacy(handle)) => {
+                drop(handle);
+                Ok(())
+            }
+            Some(ActiveRegistration::CustomExtended { connection, path }) => {
+                let result = self.call_unregister(&connection, &path).await;
+                let _ = connection
+                    .object_server()
+                    .remove::<ExtendedAdvertisement, _>(path.as_str())
+                    .await;
+                result
+            }
+            Some(ActiveRegistration::CustomScanResponse { connection, path }) => {
+                let result = self.call_unregister(&connection, &path).await;
+                let _ = connection
+                    .object_server()
+                    .remove::<ScanResponseAdvertisement, _>(path.as_str())
+                    .await;
+                result
+            }
+        }
+    }
+}
+
+fn next_advertisement_path() -> String {
+    format!("/org/seuil/advertising/{}", uuid::Uuid::new_v4().simple())
+}
+
+fn manufacturer_property(
+    payload: &[u8],
+) -> zbus::fdo::Result<HashMap<u16, zbus::zvariant::OwnedValue>> {
+    let value = zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(payload.to_vec()))
+        .map_err(|error| zbus::fdo::Error::Failed(format!("encode manufacturer data: {error}")))?;
+    Ok(HashMap::from([(SAMSUNG_COMPANY_ID, value)]))
+}
+
+/// Custom `org.bluez.LEAdvertisement1` object carrying extended advertising.
+struct ExtendedAdvertisement {
+    manufacturer_data: Vec<u8>,
+    secondary_channel: String,
+}
+
+#[zbus::interface(name = "org.bluez.LEAdvertisement1")]
+impl ExtendedAdvertisement {
+    #[zbus(property, name = "Type")]
+    fn advertisement_type(&self) -> String {
+        "peripheral".to_owned()
+    }
+
+    #[zbus(property)]
+    fn manufacturer_data(&self) -> zbus::fdo::Result<HashMap<u16, zbus::zvariant::OwnedValue>> {
+        manufacturer_property(&self.manufacturer_data)
+    }
+
+    #[zbus(property)]
+    fn secondary_channel(&self) -> String {
+        self.secondary_channel.clone()
+    }
+
+    /// BlueZ calls Release when it tears down a registered advertisement.
+    fn release(&self) {
+        debug!("BlueZ released the extended BLE advertisement object");
+    }
+}
+
+/// Custom `org.bluez.LEAdvertisement1` object carrying base data and scan response.
+struct ScanResponseAdvertisement {
+    manufacturer_data: Vec<u8>,
+    scan_response_manufacturer_data: Vec<u8>,
+}
+
+#[zbus::interface(name = "org.bluez.LEAdvertisement1")]
+impl ScanResponseAdvertisement {
+    #[zbus(property, name = "Type")]
+    fn advertisement_type(&self) -> String {
+        "peripheral".to_owned()
+    }
+
+    #[zbus(property)]
+    fn manufacturer_data(&self) -> zbus::fdo::Result<HashMap<u16, zbus::zvariant::OwnedValue>> {
+        manufacturer_property(&self.manufacturer_data)
+    }
+
+    #[zbus(property)]
+    fn scan_response_manufacturer_data(
+        &self,
+    ) -> zbus::fdo::Result<HashMap<u16, zbus::zvariant::OwnedValue>> {
+        manufacturer_property(&self.scan_response_manufacturer_data)
+    }
+
+    /// BlueZ calls Release when it tears down a registered advertisement.
+    fn release(&self) {
+        debug!("BlueZ released the scan response BLE advertisement object");
+    }
+}
+
+fn extract_u8_capability(
+    capabilities: &HashMap<String, zbus::zvariant::OwnedValue>,
+    key: &str,
+) -> Result<u8, CapabilityQueryError> {
+    let value = capabilities
+        .get(key)
+        .ok_or_else(|| CapabilityQueryError::new(format!("missing_{key}")))?;
+    if let Ok(value) = u8::try_from(value) {
+        return Ok(value);
+    }
+    if let Ok(value) = u16::try_from(value) {
+        return u8::try_from(value)
+            .map_err(|_| CapabilityQueryError::new(format!("invalid_{key}")));
+    }
+    if let Ok(value) = u32::try_from(value) {
+        return u8::try_from(value)
+            .map_err(|_| CapabilityQueryError::new(format!("invalid_{key}")));
+    }
+    Err(CapabilityQueryError::new(format!("invalid_{key}")))
+}
+
+/// Installed BlueZ D-Bus XML interface locations that may carry the client
+/// `org.bluez.LEAdvertisement1` interface definition. Text API documentation
+/// has no deterministic full property table, so it is not parsed; without an
+/// XML interface definition the experimental properties stay unconfirmed.
+const INSTALLED_BLUEZ_INTERFACE_FILES: &[&str] = &[
+    "/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml",
+    "/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml",
+];
+
+struct InstalledInterfaceProbe {
+    probe: InterfaceProbeResult,
+    properties: Vec<String>,
+}
+
+async fn probe_installed_le_advertisement_interface() -> InstalledInterfaceProbe {
+    for path in INSTALLED_BLUEZ_INTERFACE_FILES {
+        let Ok(content) = tokio::fs::read_to_string(path).await else {
+            continue;
+        };
+        let properties = parse_bluez_interface_definition(&content);
+        if !properties.is_empty() {
+            return InstalledInterfaceProbe {
+                probe: InterfaceProbeResult::Confirmed,
+                properties,
+            };
+        }
+    }
+    InstalledInterfaceProbe {
+        probe: InterfaceProbeResult::Unconfirmed,
+        properties: Vec::new(),
+    }
+}
+
+/// Parse installed BlueZ D-Bus XML data for the client
+/// `org.bluez.LEAdvertisement1` property list. Returns an empty list when the
+/// interface definition or its properties are absent.
+pub fn parse_bluez_interface_definition(content: &str) -> Vec<String> {
+    parse_le_advertisement_interface_xml(content)
+}
+
+/// Focused pure parser for the client `org.bluez.LEAdvertisement1` interface
+/// definition in D-Bus XML.
+pub fn parse_le_advertisement_interface_xml(xml: &str) -> Vec<String> {
+    parse_interface_properties(xml, "org.bluez.LEAdvertisement1")
+}
+
+/// Extract property names declared for one interface in D-Bus introspection XML.
+pub fn parse_interface_properties(xml: &str, interface: &str) -> Vec<String> {
+    let marker = format!("name=\"{interface}\"");
+    let Some(start) = xml.find(&marker) else {
+        return Vec::new();
+    };
+    let after = &xml[start..];
+    let end = after.find("</interface>").unwrap_or(after.len());
+    let mut block = &after[..end];
+    let mut properties = Vec::new();
+    while let Some(index) = block.find("<property") {
+        block = &block[index + "<property".len()..];
+        let tag_end = block.find('>').unwrap_or(block.len());
+        let tag = &block[..tag_end];
+        if let Some(name) = xml_attribute(tag, "name") {
+            properties.push(name.to_owned());
+        }
+        block = &block[tag_end..];
+    }
+    properties
+}
+
+fn xml_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
+    let needle = format!("{attribute}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+async fn probe_bluez_version() -> Option<String> {
+    for program in [
+        "/usr/sbin/bluetoothd",
+        "/usr/libexec/bluetooth/bluetoothd",
+        "/usr/lib/bluetooth/bluetoothd",
+        "/usr/bin/bluetoothd",
+    ] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::process::Command::new(program)
+                .arg("--version")
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(output)) = output
+            && output.status.success()
+        {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !version.is_empty() {
+                return Some(version);
+            }
+        }
+    }
+    None
+}
+
+fn bluer_error_name(error: &bluer::Error) -> Option<String> {
+    use bluer::ErrorKind;
+    let name = match &error.kind {
+        ErrorKind::AlreadyExists => ERR_ALREADY_EXISTS,
+        ErrorKind::InProgress => ERR_IN_PROGRESS,
+        ErrorKind::InvalidArguments => ERR_INVALID_ARGUMENTS,
+        ErrorKind::InvalidLength => "org.bluez.Error.InvalidLength",
+        ErrorKind::NotSupported => ERR_NOT_SUPPORTED,
+        ErrorKind::NotPermitted => ERR_NOT_PERMITTED,
+        ErrorKind::NotReady => ERR_NOT_READY,
+        ErrorKind::Failed => "org.bluez.Error.Failed",
+        ErrorKind::NotAvailable => "org.bluez.Error.NotAvailable",
+        ErrorKind::NotAuthorized => "org.bluez.Error.NotAuthorized",
+        ErrorKind::AlreadyConnected => "org.bluez.Error.AlreadyConnected",
+        ErrorKind::Internal(bluer::InternalErrorKind::DBus(name)) => return Some(name.clone()),
+        _ => return None,
+    };
+    Some(name.to_owned())
+}
+
+fn zbus_error_name(error: &zbus::Error) -> Option<String> {
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        zbus::Error::FDO(error) => {
+            use zbus::DBusError;
+            Some(error.name().to_string())
+        }
+        _ => None,
+    }
+}
+
+fn registration_error_from_zbus(error: &zbus::Error) -> RegistrationError {
+    RegistrationError {
+        error_name: zbus_error_name(error),
+    }
+}
+
+fn capability_error_from_zbus(error: &zbus::Error) -> CapabilityQueryError {
+    CapabilityQueryError::new(zbus_error_name(error).unwrap_or_else(|| "probe_failed".to_owned()))
+}

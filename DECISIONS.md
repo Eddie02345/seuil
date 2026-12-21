@@ -81,3 +81,8 @@ Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
 
 Decision: BlueZ 5.83 is the minimum supported version; correct the stale dependency table in the SteamOS deck spec.
 Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
+
+## 2026-12-21: Capability-aware BLE advertisement budget and fallback
+
+Decision: Query BlueZ advertising capabilities before registration and never submit a legacy payload above the adapter's limit. Prefer extended advertising for the full 26-byte MCF payload, then BlueZ scan response manufacturer data, and fall back to the 22-byte base payload with a warning when scan response is unsupported or rejected. Keep type-1/type-3 parsing unchanged and retain backoff retries only for transient registration collisions.
+Plan: .agent/main-plan/plan-seuil-ble-advertisement-20261221-1909.md

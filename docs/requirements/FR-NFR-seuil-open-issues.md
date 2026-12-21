@@ -1,7 +1,7 @@
 # Seuil Open Issues Delta: Functional and Non-Functional Requirements
 
-**Version:** 1.0
-**Date:** 2026-12-18
+**Version:** 1.1
+**Date:** 2026-12-21
 **Author:** [Author]
 **Status:** DRAFT
 
@@ -528,9 +528,11 @@ These baseline requirements are contradicted or extended by the delta and are am
 |----|----|----|-----|--------|
 | BR-006 | UR-010, UR-012 | FR-031, FR-032, FR-033, FR-034, FR-037, FR-039, FR-040, FR-041 | NFR-008, NFR-010 | Draft |
 | BR-007 | UR-008, UR-009, UR-011 | FR-026, FR-027, FR-029, FR-030, FR-038 | NFR-008 | Draft |
-| BR-008 | UR-011, UR-012 | FR-028, FR-035, FR-036, FR-040 | NFR-009 | Draft |
+| BR-008 | UR-011, UR-012 | FR-027, FR-028, FR-029, FR-035, FR-036, FR-040 | NFR-009 | Draft |
 
 Orphans: none. Dead ends: none.
+
+BR-008 correction note: this note explains only the addition of FR-027 and FR-029 to the BR-008 row because both trace to UR-011, which reaches both BR-007 and BR-008. Other pre-existing row placements remain unchanged, including FR-040 appearing under both BR-006 and BR-008 through UR-012. `requirements-seuil-open-issues.json` retains direct trace entries and does not list BR-008 for FR-027 or FR-029.
 
 ### 7. Glossary
 
@@ -548,4 +550,5 @@ Orphans: none. Dead ends: none.
 
 | Version | Date | Author | Changes |
 |---------|------|--------|---------|
+| 1.1 | 2026-12-21 | [Author] | Corrected BR-008 traceability row to include FR-027 and FR-029 under UR-011 and documented the BR-008 correction relative to the JSON trace entries |
 | 1.0 | 2026-12-18 | [Author] | Initial delta functional and non-functional requirements for open issues #10, #11, #12, #13, and #18 |
