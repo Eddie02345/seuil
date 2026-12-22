@@ -1,8 +1,8 @@
 # Verification
 
-**Last updated:** 2026-12-19
-**Scope:** Open issue set #10, #11, #12, #13, and #18 (`specs/spec-open-issues-fixes.md`)
-**Related sources:** `docs/requirements/FR-NFR-seuil-open-issues.md` (`FR-039`, `FR-040`, `NFR-010`), `DECISIONS.md` (2026-12-18 entries)
+**Last updated:** 2026-12-21
+**Scope:** Open issue set #10, #11, #12, #13, and #18 (`specs/spec-open-issues-fixes.md`), plus issue #23 documentation review (`specs/spec-ble-advertisement.md`)
+**Related sources:** `docs/requirements/FR-NFR-seuil-open-issues.md` (`FR-039`, `FR-040`, `NFR-010`), `DECISIONS.md` (2026-12-18 entries); issue #23: `docs/requirements/FR-NFR-seuil-ble-advertisement.md` (`FR-046`)
 
 ## Current status
 
@@ -86,3 +86,25 @@ Review conclusion: the instrumentation satisfies NFR-010 by source review for
 credential-free fields, bounded per-record length and retained record count, and
 human-readable single-line records. A live hardware log capture remains part of
 the unverified hardware run above.
+
+## Issue #23 documentation review (FR-046)
+
+**Review date:** 2026-12-21
+**Scope:** Protocol and README documentation of the capability-aware BLE
+advertisement strategy, byte budgets, and base-payload fallback warning.
+
+| Item | Review result | Evidence |
+|---|---|---|
+| Protocol documentation | **COMPLETE** | `docs/PROTOCOL_SPEC.md` section 2.12 records the outgoing 22-byte base and 26-byte full MCF composition, the 31-byte legacy advertising limit, the 24-byte legacy manufacturer payload limit with Flags AD present, scan response Flags AD omission and 30-byte manufacturer AD entry within 31 bytes, the capability query, the extended, scan response, and base-payload carrier order, the fallback warning, and `[INFERRED]` / `[NEEDS VALIDATION]` confidence notes. |
+| README documentation | **COMPLETE** | `README.md` advertisement notes and troubleshooting rows describe the capability-aware strategy, the legacy and scan response budgets, the `Ctx={lost}` condition, and that the base-payload fallback warning means the 22-byte base payload was registered because the full 26-byte payload could not be carried. |
+
+### Issue #23 hardware and BlueZ experimental property checks
+
+These checks remain **UNVERIFIED** and **`[NEEDS VALIDATION]`** until a physical
+hardware run records evidence. Documentation review does not verify hardware
+behavior and does not change any hardware status above.
+
+| ID | Check | Expected result | Status |
+|---|---|---|---|
+| HW-23-01 | BlueZ 5.83 experimental `ScanResponseManufacturerData` and `SecondaryChannel` property availability and enforcement | The support-confirmation predicate detects actual support; unconfirmed or rejected properties fall back to the 22-byte base payload without a retry loop | **UNVERIFIED** (`[NEEDS VALIDATION]`) |
+| HW-23-02 | Physical advertisement registration and phone behavior across adapters with extended advertising, scan response, or neither capability | The full 26-byte payload is carried through the selected carrier when confirmed; otherwise the 22-byte base payload registers within legacy limits with the fallback warning, and the phone maps and switches the Buds as expected | **UNVERIFIED** (not run on hardware) |

@@ -1,0 +1,219 @@
+{
+  "project_name": "Seuil BLE Advertisement Budget Delta",
+  "version": "1.0",
+  "date": "2026-12-21",
+  "status": "draft",
+  "requirements": [
+    {
+      "id": "BR-009",
+      "type": "business",
+      "text": "To preserve Buds advertisement availability on adapters with a 31-byte legacy advertising limit, the business must make advertisement registration capability-aware so a 26-byte MCF payload never causes BlueZ registration failures or retry loops, while keeping type-1 and type-3 parsing unchanged and documenting the limits.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": [],
+      "scenarios": []
+    },
+    {
+      "id": "UR-013",
+      "type": "user",
+      "text": "The desktop user shall have the Buds advertisement stay available across adapter capability profiles, with the full MCF payload delivered through extended advertising or scan response when supported, a valid base advertisement kept otherwise, and the 22-byte base payload registered with a warning when scan response is unsupported or rejected; registration retries shall occur only for transient collisions, existing type-1 and type-3 parsing shall stay unchanged, and README and protocol documentation shall record the strategy and byte limits.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": "Desktop user and maintainer",
+      "traces_to": ["BR-009"],
+      "scenarios": []
+    },
+    {
+      "id": "FR-042",
+      "type": "functional",
+      "text": "The advertiser SHALL query the adapter's advertising capabilities before registration and SHALL never submit an oversize legacy payload, keeping legacy advertising data at most 31 bytes total including Flags AD and manufacturer AD overhead and a single legacy manufacturer payload at most 24 bytes when Flags AD is present; scan response data SHALL omit Flags AD and its full manufacturer AD entry SHALL stay at most 31 bytes (26-byte payload plus 4-byte manufacturer AD header equals 30 bytes).",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-013"],
+      "scenarios": [
+        {
+          "name": "Capability query precedes registration",
+          "given": "the advertiser has not yet queried adapter advertising capabilities",
+          "when": "the advertiser begins registration",
+          "then": "it queries adapter capabilities before the first registration attempt"
+        },
+        {
+          "name": "22-byte base payload fits legacy advertising",
+          "given": "the 22-byte Samsung MCF base payload and an adapter with a 31-byte legacy limit",
+          "when": "the advertiser builds the legacy payload",
+          "then": "the total legacy advertising data stays at most 31 bytes including Flags AD and manufacturer AD overhead AND the manufacturer payload stays at most 24 bytes with Flags AD present AND registration proceeds"
+        },
+        {
+          "name": "Oversize legacy payload is not submitted",
+          "given": "the 26-byte MCF payload and an adapter with a 31-byte legacy limit",
+          "when": "the legacy manufacturer payload would exceed 24 bytes with Flags AD present",
+          "then": "the advertiser does not submit the oversize legacy payload to BlueZ AND it selects a supported carrier or fallback instead"
+        },
+        {
+          "name": "Exact legacy boundary accepted",
+          "given": "legacy advertising data of exactly 31 bytes total including Flags AD and manufacturer AD overhead, and a manufacturer payload of exactly 24 bytes with Flags AD present",
+          "when": "the capability check evaluates the payload",
+          "then": "the payload is treated as within the legacy limit"
+        },
+        {
+          "name": "Scan response omits Flags AD and fits its 31-byte entry",
+          "given": "the full 26-byte MCF payload delivered through a BlueZ scan response",
+          "when": "the advertiser builds the scan response data",
+          "then": "the scan response omits Flags AD AND its full manufacturer AD entry is 30 bytes (26-byte payload plus 4-byte manufacturer AD header) AND the scan response entry stays within the 31-byte limit"
+        }
+      ]
+    },
+    {
+      "id": "FR-043",
+      "type": "functional",
+      "text": "The advertiser SHALL select the advertisement strategy in this order: extended advertising carrying the full 26-byte MCF payload when the adapter supports it; otherwise a valid legacy base advertisement with the full MCF payload in a BlueZ scan response; otherwise the 22-byte base payload with a warning when scan response is unsupported or rejected.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-013"],
+      "scenarios": [
+        {
+          "name": "Extended advertising used when available",
+          "given": "the adapter supports extended advertising and the full MCF payload is 26 bytes",
+          "when": "the advertiser registers the advertisement",
+          "then": "the full 26-byte MCF payload is carried in extended advertising AND the advertiser does not depend on scan response"
+        },
+        {
+          "name": "Scan response carries full payload with valid base advertisement",
+          "given": "the adapter does not support extended advertising, supports scan response, and legacy advertising cannot fit the full 26-byte payload",
+          "when": "the advertiser registers the advertisement",
+          "then": "the advertising data carries a valid base advertisement within the legacy limits AND the full 26-byte MCF payload is placed in the BlueZ scan response AND the scan response omits Flags AD and its full manufacturer AD entry stays within 31 bytes (30 bytes including the 4-byte header)"
+        },
+        {
+          "name": "Scan response unsupported falls back to base payload",
+          "given": "the adapter supports neither extended advertising nor scan response and the full payload cannot fit legacy advertising",
+          "when": "the advertiser cannot place the full payload",
+          "then": "the advertiser registers the 22-byte base payload within legacy limits AND it emits a warning naming the base-payload fallback"
+        },
+        {
+          "name": "Scan response rejected falls back to base payload",
+          "given": "the advertiser attempts scan response delivery with the full payload",
+          "when": "BlueZ rejects the scan response registration",
+          "then": "the advertiser registers the 22-byte base payload within legacy limits AND it emits a warning naming the base-payload fallback"
+        }
+      ]
+    },
+    {
+      "id": "FR-044",
+      "type": "functional",
+      "text": "The advertiser SHALL retry registration with backoff only for transient registration collisions and SHALL NOT retry payload-size or capability rejections in a loop.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-013"],
+      "scenarios": [
+        {
+          "name": "Transient collision retries with backoff",
+          "given": "BlueZ rejects registration with a transient registration collision",
+          "when": "the advertiser processes the failure",
+          "then": "it retries registration with backoff under the existing retry policy"
+        },
+        {
+          "name": "Payload-size rejection does not loop",
+          "given": "a registration is rejected for payload size",
+          "when": "the advertiser processes the rejection",
+          "then": "it does not enter a backoff retry loop AND it advances to the next supported carrier in FR-043 order, ending at the base-payload fallback"
+        },
+        {
+          "name": "Scan response capability rejection advances to fallback",
+          "given": "the advertiser attempts scan response delivery with the full payload",
+          "when": "BlueZ rejects the scan response registration because scan response is unsupported",
+          "then": "it does not enter a backoff retry loop AND it advances to the base-payload fallback in FR-043 order with a warning"
+        }
+      ]
+    },
+    {
+      "id": "FR-045",
+      "type": "functional",
+      "text": "The manufacturer-data parser SHALL keep existing type-1 and type-3 parsing unchanged.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-013"],
+      "scenarios": [
+        {
+          "name": "Type-1 parsing unchanged",
+          "given": "a type-1 manufacturer-data advertisement",
+          "when": "the parser processes it",
+          "then": "the parsed result matches the pre-change type-1 behavior"
+        },
+        {
+          "name": "Type-3 parsing unchanged",
+          "given": "a type-3 manufacturer-data advertisement",
+          "when": "the parser processes it",
+          "then": "the parsed result matches the pre-change type-3 behavior"
+        },
+        {
+          "name": "Parsing unaffected by advertisement carrier",
+          "given": "the full MCF payload delivered through extended advertising or a scan response",
+          "when": "the parser processes the payload",
+          "then": "type-1 and type-3 record semantics remain unchanged"
+        }
+      ]
+    },
+    {
+      "id": "FR-046",
+      "type": "functional",
+      "text": "README and protocol documentation SHALL describe the capability-aware advertising strategy, the 31-byte legacy advertising limit, the 24-byte legacy manufacturer payload limit with Flags present, the scan response budget (omits Flags AD; 26-byte payload plus 4-byte manufacturer AD header equals 30 bytes, within 31 bytes), and the base-payload fallback warning.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-013"],
+      "scenarios": [
+        {
+          "name": "Protocol documentation records strategy and limits",
+          "given": "a contributor reads the protocol documentation",
+          "when": "they inspect the BLE advertisement section",
+          "then": "it states the 31-byte legacy advertising limit, the 24-byte legacy manufacturer payload limit with Flags present, the scan response Flags AD omission and 30-byte manufacturer AD entry within 31 bytes, and the extended, scan response, and base-payload fallback order"
+        },
+        {
+          "name": "README explains fallback warning",
+          "given": "a user reads the README troubleshooting or advertisement notes",
+          "when": "they encounter the base-payload fallback warning",
+          "then": "the README explains that the 22-byte base payload is registered because the full payload could not be carried"
+        }
+      ]
+    },
+    {
+      "id": "NFR-011",
+      "type": "nonfunctional",
+      "text": "The capability-aware advertiser SHALL operate across BlueZ 5.83 or newer adapter capability profiles, including adapters with neither extended advertising nor scan response support, keeping a valid base advertisement within legacy limits in every profile.",
+      "priority": "must",
+      "category": "compatibility",
+      "stakeholder": null,
+      "traces_to": ["UR-013", "BR-009"],
+      "scenarios": []
+    }
+  ],
+  "traceability": [
+    { "requirement_id": "FR-042", "traces_to": ["UR-013", "BR-009"], "verified_by": "adapter capability query and legacy payload budget tests" },
+    { "requirement_id": "FR-043", "traces_to": ["UR-013", "BR-009"], "verified_by": "advertisement strategy tests for extended, scan response, unsupported, and rejected profiles" },
+    { "requirement_id": "FR-044", "traces_to": ["UR-013", "BR-009"], "verified_by": "registration retry scope tests" },
+    { "requirement_id": "FR-045", "traces_to": ["UR-013", "BR-009"], "verified_by": "existing type-1 and type-3 parser tests" },
+    { "requirement_id": "FR-046", "traces_to": ["UR-013", "BR-009"], "verified_by": "README and protocol documentation review" },
+    { "requirement_id": "NFR-011", "traces_to": ["UR-013", "BR-009"], "verified_by": "adapter capability profile test matrix" }
+  ],
+  "notes": [
+    "GitHub issue #23 facts: the 22-byte Samsung MCF manufacturer-data advertisement registers successfully; adding the connected Buds type-3 record makes the manufacturer payload 26 bytes and the legacy advertising packet 33 bytes with Flags AD and manufacturer AD overhead, exceeding the 31-byte legacy limit and causing BlueZ registration failures and retry loops.",
+    "Settled decision recorded in DECISIONS.md for 2026-12-21: query BlueZ advertising capabilities before registration, never submit a legacy payload above the adapter limit, prefer extended advertising then BlueZ scan response manufacturer data, fall back to the 22-byte base payload with a warning when scan response is unsupported or rejected, keep type-1/type-3 parsing unchanged, and retain backoff retries only for transient registration collisions.",
+    "Scan response budget: scan response data omits Flags AD and its full manufacturer AD entry is 26 payload bytes plus a 4-byte manufacturer AD header, 30 bytes total, within the 31-byte limit.",
+    "Delivery process note (not a product requirement): issues #18, #13, #12, and #10 close with tailored comments; issue #11 stays open. Existing open-issues requirement statuses stay unchanged. Hardware verification is not claimed for merged open-issues fixes."
+  ],
+  "baseline_amendments": [
+    { "requirement_id": "FR-015", "amendment": "Planned, lands in a later documentation/spec step: advertiser registration retry with backoff applies only to transient registration collisions; payload-size and capability rejections advance to the next carrier in FR-043 order instead of retrying. This delta does not claim the baseline FR-015 statement or affected transport-spec wording is already amended." }
+  ],
+  "out_of_scope": [
+    { "item": "Claiming hardware verification for issue #23 or merged open-issues fixes", "reason": "No hardware verification run is in scope", "deferred_to": "hardware verification run" },
+    { "item": "Executing physical adapter capability verification", "reason": "Hardware-only verification remains unverified until run on hardware", "deferred_to": "hardware verification run" },
+    { "item": "Phone-side protocol behavior", "reason": "Samsung's protocol is fixed; only the Linux peer adapts", "deferred_to": "never" },
+    { "item": "README and protocol doc edits in this requirements step", "reason": "This step writes delta requirements only", "deferred_to": "later plan steps" }
+  ],
+  "open_questions": []
+}

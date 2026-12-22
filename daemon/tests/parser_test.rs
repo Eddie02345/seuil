@@ -384,22 +384,29 @@ fn malformed_coc_frames_are_rejected_without_panicking() {
 
 // [FR-011 | FR-NFR 2.11 Scenario "Valid advertisement acted on" and "Bad
 // checksum ignored"] Boundary: an advertisement built from the account
-// matches its fingerprint checksum, and corrupting the checksum byte breaks
-// the match so the payload is not acted on.
+// matches its fingerprint checksum, and a forged checksum byte chosen outside
+// both accepted key buckets and the zero-checksum fallback breaks the match so
+// the payload is not acted on.
 #[test]
 fn advertisement_checksum_distinguishes_matching_and_forged_payloads() {
+    const CHECKSUM_OFFSET: usize = 2;
+    let keys = bound_keys();
     let data = built_adv(AudioState::Streaming);
     assert!(
-        ble::advertisement_checksum_matches(&data, &bound_keys()),
+        ble::advertisement_checksum_matches(&data, &keys),
         "a built advertisement must match its account fingerprint"
     );
-    let breaking = (0..data.len()).any(|pos| {
-        let mut forged = data.clone();
-        forged[pos] ^= 0xff;
-        !ble::advertisement_checksum_matches(&forged, &bound_keys())
-    });
+    let forged_checksum = (0u8..=u8::MAX)
+        .find(|&byte| byte != 0 && !keys.checksum_matches(byte))
+        .expect("there is always a byte outside the two accepted key buckets and zero");
     assert!(
-        breaking,
-        "corrupting the checksum byte must break the fingerprint match"
+        !keys.checksum_matches(forged_checksum) && forged_checksum != 0,
+        "the forged checksum must be outside accepted buckets and the zero fallback"
+    );
+    let mut forged = data.clone();
+    forged[CHECKSUM_OFFSET] = forged_checksum;
+    assert!(
+        !ble::advertisement_checksum_matches(&forged, &keys),
+        "a forged checksum byte must break the fingerprint match"
     );
 }

@@ -598,6 +598,11 @@ async fn main() -> Result<()> {
     };
     let local_playback = Arc::new(AtomicBool::new(false));
 
+    // [FR-044] Typed advertiser exits feed the pure no-respawn supervisor.
+    let (advertiser_exit_tx, mut advertiser_exit_rx) =
+        mpsc::channel::<(u64, ble::AdvertiserExit)>(4);
+    let mut advertiser_supervisor = ble::AdvertiserSupervisor::new();
+
     // Supervised transport sessions: scan, advertiser, and Buds ownership watch.
     let mut transport = TransportSessions::new(
         adapter,
@@ -608,6 +613,7 @@ async fn main() -> Result<()> {
         command_channels.clone(),
         channel_tasks.clone(),
         buds_obs_tx,
+        advertiser_exit_tx,
     );
     transport.start().await?;
     let mut wiring = EventWiring {
@@ -691,6 +697,11 @@ async fn main() -> Result<()> {
                     lifecycle_enabled = false;
                     continue;
                 };
+                let power_event = match &lifecycle {
+                    LifecycleEvent::Resume => Some(ble::PowerEvent::Resume),
+                    LifecycleEvent::PoweredOn => Some(ble::PowerEvent::PoweredOn),
+                    _ => None,
+                };
                 match lifecycle {
                     LifecycleEvent::Suspend | LifecycleEvent::PoweredOff => {
                         if transport_active {
@@ -702,11 +713,20 @@ async fn main() -> Result<()> {
                     }
                     LifecycleEvent::Resume | LifecycleEvent::PoweredOn => {
                         // A wake fires once even when logind and the adapter
-                        // both report it.
-                        if transport_active {
+                        // both report it. A pending adapter-not-ready
+                        // advertiser exit restarts only on this power event.
+                        let restart_advertiser = !transport_active
+                            || advertiser_supervisor.is_waiting_for_power_on();
+                        if !restart_advertiser {
                             continue;
                         }
                         if restart_transport_with_backoff(&mut transport).await {
+                            // Clear the supervisor wait only after the restart
+                            // actually succeeds so a failed restart keeps the
+                            // pending power-on recovery.
+                            if let Some(event) = power_event {
+                                let _ = advertiser_supervisor.on_power_event(event);
+                            }
                             transport_active = true;
                             if let Some((event, psm)) = last_coc_target.clone()
                                 // [FR-009] Exactly one redial attempt follows a
@@ -722,6 +742,8 @@ async fn main() -> Result<()> {
                                 )
                                 .await;
                             }
+                        } else {
+                            transport_active = false;
                         }
                     }
                     LifecycleEvent::AdapterLost => {
@@ -737,6 +759,8 @@ async fn main() -> Result<()> {
                         transport.replace_adapter(adapter);
                         wiring.adapter = Some(transport.adapter.clone());
                         if restart_transport_with_backoff(&mut transport).await {
+                            let _ =
+                                advertiser_supervisor.on_power_event(ble::PowerEvent::Reacquired);
                             transport_active = true;
                             if let Some((event, psm)) = last_coc_target.clone()
                                 && dial_authentic(&event, &cli.phone, &refresh_keys)
@@ -749,8 +773,27 @@ async fn main() -> Result<()> {
                                 )
                                 .await;
                             }
+                        } else {
+                            transport_active = false;
                         }
                     }
+                }
+            }
+            Some((epoch, exit)) = advertiser_exit_rx.recv() => {
+                if epoch != transport.epoch {
+                    debug!(epoch, current_epoch = transport.epoch, "Ignoring a stale BLE advertiser exit");
+                    continue;
+                }
+                match advertiser_supervisor.on_advertiser_exit(exit) {
+                    ble::SupervisorAction::WaitForPowerOn => {
+                        info!("BLE advertiser is waiting for the next adapter power-on event");
+                    }
+                    ble::SupervisorAction::Restart => {
+                        if restart_transport_with_backoff(&mut transport).await {
+                            transport_active = true;
+                        }
+                    }
+                    ble::SupervisorAction::None => {}
                 }
             }
             Some(mut ble_event) = ble_rx.recv() => {
@@ -2445,6 +2488,7 @@ struct TransportSessions {
     channels: CommandChannels,
     channel_tasks: ChannelTasks,
     buds_obs_tx: mpsc::Sender<BudsObservation>,
+    advertiser_exit_tx: mpsc::Sender<(u64, ble::AdvertiserExit)>,
     epoch: u64,
     scan: Option<JoinHandle<()>>,
     advertiser: Option<(JoinHandle<()>, mpsc::Sender<ble::AdvUpdate>)>,
@@ -2462,6 +2506,7 @@ impl TransportSessions {
         channels: CommandChannels,
         channel_tasks: ChannelTasks,
         buds_obs_tx: mpsc::Sender<BudsObservation>,
+        advertiser_exit_tx: mpsc::Sender<(u64, ble::AdvertiserExit)>,
     ) -> Self {
         Self {
             adapter,
@@ -2472,6 +2517,7 @@ impl TransportSessions {
             channels,
             channel_tasks,
             buds_obs_tx,
+            advertiser_exit_tx,
             epoch: 0,
             scan: None,
             advertiser: None,
@@ -2516,9 +2562,14 @@ impl TransportSessions {
         let (tx, rx) = mpsc::channel::<ble::AdvUpdate>(8);
         let adapter = self.adapter.clone();
         let epoch = self.epoch;
+        let exit_tx = self.advertiser_exit_tx.clone();
         let task = tokio::spawn(async move {
-            if let Err(error) = ble::advertiser_task(adapter, key_derivation, rx).await {
-                error!(epoch, "BLE advertiser stopped: {error:#}");
+            let backend = ble::BlueZAdvertisementBackend::new(adapter);
+            if let Err(exit) = ble::advertiser_task(backend, key_derivation, rx).await {
+                error!(epoch, %exit, "BLE advertiser stopped");
+                if exit_tx.send((epoch, exit)).await.is_err() {
+                    debug!(epoch, "BLE advertiser exit observer dropped");
+                }
             }
         });
         Some((task, tx))

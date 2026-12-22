@@ -19,9 +19,20 @@ phone <---------------------------> seuil <-------------------------------------
 
 1. **Advertisement.** Seuil broadcasts a Samsung manufacturer payload (company
    `0x0075`): header, rotating checksum, the account XOR seed, and an
-   obfuscated LTV block. The type-1 record carries the LE CoC PSM. The type-3
-   AD record carries the connected Buds' advertisement id and state flags, so
-   the phone can map PSM owner to Buds and target a handoff.
+   obfuscated LTV block. The 22-byte base payload carries the type-1 record
+   with the LE CoC PSM. With connected Buds, the type-3 AD record adds the
+   Buds' advertisement id and state flags, so the phone can map PSM owner to
+   Buds and target a handoff, bringing the MCF payload to 26 bytes. Seuil
+   queries the adapter's BlueZ advertising capabilities before registering and
+   never submits a legacy payload over the 31-byte legacy advertising limit
+   (24 bytes of manufacturer payload with the Flags AD present). It carries
+   the full 26-byte payload in extended advertising when confirmed available,
+   otherwise in a BlueZ scan response when confirmed available (the scan
+   response omits Flags AD; the 26-byte payload plus the 4-byte manufacturer AD
+   header is 30 bytes), and otherwise registers the 22-byte base payload within
+   legacy limits with a base-payload fallback warning. The byte budgets and
+   carrier order are in
+   [`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md) section 2.12.
 2. **Channel.** The phone's `mcfds` app opens an LE Credit-Based CoC on that
    PSM. Seuil authenticates with the 3-message Samsung account handshake
    (AES-256-GCM AUTH_INITIATE / AUTH_INITIATE_REPLY / AUTH_REPLY, P-256 ECDH
@@ -312,7 +323,8 @@ AES-256-GCM encrypted with a local key.
 | SDP warning at startup | `sdptool` is missing; optional, the daemon continues. Install `bluez-deprecated-tools` on Arch, `bluez` on Debian/Ubuntu, or `bluez-deprecated` on Fedora to restore the check |
 | `could not read the address of hci0` | Pass the adapter MAC: `seuil setup --bt-address XX:XX:XX:XX:XX:XX` |
 | `userKeyDecrypt fail` on the phone | Re-enroll: `seuil setup --reauth` (the account key no longer matches) |
-| `Ctx={lost}` in phone logs | The advertisement type-1/type-3 records are malformed or the phone has not scanned yet; confirm the daemon advertised a 26-byte payload |
+| `base-payload fallback` warning in daemon log | The full 26-byte MCF payload with the connected Buds type-3 record could not be carried, so Seuil registered the 22-byte base payload within legacy limits. Extended advertising or scan response was unsupported, support was unconfirmed, or registration was rejected; the type-1 PSM record is still advertised. Check BlueZ is 5.83 or newer and review the capability warning in the log |
+| `Ctx={lost}` in phone logs | The advertisement type-1/type-3 records are malformed or the phone has not scanned yet; confirm the daemon registered the full 26-byte payload. If the log shows the base-payload fallback warning, the 22-byte base payload was registered because the full payload could not be carried, so the phone has no type-3 Buds record |
 | `os error 107` / `104` on the CoC | The phone closed the app-side socket; check the phone's `mcfds` logcat, then the keepalive and reconnect ticks in the daemon log |
 | `CONTINUITY_MSG_SPP NOT found on phone` | The phone is not exposing the Continuity SPP service yet; see the phone checklist below |
 | Buds never move | BlueZ must see the Buds as paired; the phone must be unlocked once after boot for Auto Switch |

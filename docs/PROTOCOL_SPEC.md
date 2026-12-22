@@ -395,6 +395,139 @@ This narrows the earlier NS audio-state decision (`DECISIONS.md:12`) for peer
 context only. The verified mapping is also recorded in
 `docs/decisions/006-galaxy-a54-peer-ns-ap-mapping.md`.
 
+### 2.12 Outgoing advertisement composition and capability-aware size behavior
+
+The outgoing Samsung MCF manufacturer-data advertisement is built under
+company ID `0x0075` (section 2.1). The 22-byte base payload is the Samsung MCF
+header plus the type-1 device-context record. Adding the connected Buds type-3
+advertisement descriptor produces the full 26-byte MCF payload. Outgoing
+composition and carrier selection do not change incoming parser mappings:
+type-1 and type-3 parsing in sections 2.5, 2.6, 2.9, and 2.11 stays as
+recorded. `[VERIFIED]` for the existing parser mappings.
+
+```text
+Manufacturer AD overhead
++--------+--------+------------------+
+| Length | 0xFF   | Company ID (LE)  | followed by manufacturer data
+| 1 byte | 1 byte | 0x75 0x00 (2 B)  |
++--------+--------+------------------+
+overhead = 1 length + 1 type + 2 company ID = 4 bytes
+
+Flags AD (legacy advertising data only; omitted from scan response)
++--------+--------+--------+
+| 0x02   | 0x01   | Flags  |
+| 1 byte | 1 byte | 1 byte |
++--------+--------+--------+
+overhead = 3 bytes
+```
+
+#### Legacy and scan response budgets
+
+| Budget | Limit | Derivation | 22-byte base payload | 26-byte full payload |
+|---|---|---|---|---|
+| Legacy advertising data total including Flags AD and manufacturer AD overhead | 31 bytes | 3 Flags AD + 4 manufacturer AD overhead + payload | 29 bytes (within limit) | 33 bytes (over limit) |
+| Single legacy manufacturer payload with Flags AD present | 24 bytes | 31 - 3 - 4 | 22 bytes (within limit) | 26 bytes (over limit) |
+| Scan response manufacturer AD entry without Flags AD | 31 bytes | 4 manufacturer AD overhead + payload | n/a | 30 bytes (within limit) |
+
+The exact boundaries are accepted: 31 bytes total legacy advertising data and a
+24-byte manufacturer payload with Flags AD present. 32 bytes total or a 25-byte
+manufacturer payload is rejected before submission. For scan response data,
+Flags AD is omitted; a 26-byte payload plus the 4-byte manufacturer AD header is
+30 bytes. A 31-byte scan response manufacturer AD entry (27-byte payload plus
+4-byte header) is accepted, and a 32-byte entry (28-byte payload plus 4-byte
+header) is rejected. `[INFERRED]` from the BlueZ legacy advertising size limit
+and the AD structure in section 2.1; not a new hardware capture.
+
+#### Capability query and carrier order
+
+Before the first registration attempt, the advertiser queries the adapter's
+advertising capabilities through BlueZ D-Bus `org.bluez.LEAdvertisingManager1`
+on the adapter object (`/org/bluez/hciN`): `SupportedCapabilities` (`MaxAdvLen`,
+`MaxScnRspLen`) and `SupportedSecondaryChannels`. Extended advertising is
+available when `MaxAdvLen` reports capacity above the 31-byte legacy limit,
+`SupportedSecondaryChannels` is non-empty, and the support-confirmation
+predicate confirms experimental `SecondaryChannel` support. Scan response is
+available when `MaxScnRspLen` is at least 30 bytes and the support-confirmation
+predicate confirms experimental `ScanResponseManufacturerData` support. The
+predicate runs before registration and its result is recorded in the capability
+profile; D-Bus acceptance of a client-provided `org.bluez.LEAdvertisement1`
+property is not confirmation because BlueZ can ignore an unknown property
+silently, and there is no post-registration detection of silent ignoring.
+BlueZ 5.83 availability and behavior of the experimental
+`ScanResponseManufacturerData` and `SecondaryChannel` properties are an
+unverified assumption `[NEEDS VALIDATION]` taken from external BlueZ
+LEAdvertisement D-Bus interface documentation; `daemon/src/ble/mod.rs:1596-1597`
+records that the current BlueZ D-Bus advertisement path has no scan-response
+field. If the predicate cannot confirm support, the carrier is unavailable and
+selection continues in order, ending at the SCN-033 22-byte base-payload
+fallback; if a confirmed carrier is rejected, it is classified as capability
+rejection and advances the same way. It never submits a legacy payload whose
+data exceeds the legacy budget. The carrier order is:
+
+1. Extended advertising carrying the full 26-byte MCF payload when the adapter
+   supports extended advertising and the support-confirmation predicate confirms
+   experimental `SecondaryChannel` support, registered through a custom
+   `org.bluez.LEAdvertisement1` object with the experimental `SecondaryChannel`
+   property chosen from `SupportedSecondaryChannels`.
+2. A valid legacy base advertisement within legacy limits (22-byte base
+   payload, 29 bytes total) with the full 26-byte MCF payload placed in a BlueZ
+   scan response when extended advertising is unavailable and scan response is
+   supported and support-confirmed. The scan response omits Flags AD and its
+   30-byte manufacturer AD entry (26-byte payload plus 4-byte header) stays
+   within 31 bytes. The repository note at `daemon/src/ble/mod.rs:1596-1597`
+   records that BlueZ's D-Bus advertisement object has no scan-response field,
+   so the advertiser attempts to register a custom `org.bluez.LEAdvertisement1`
+   object over `zbus` 5 exposing `ManufacturerData` for the base advertisement
+   and experimental `ScanResponseManufacturerData` for the full payload through
+   `org.bluez.LEAdvertisingManager1.RegisterAdvertisement` only when the
+   support-confirmation predicate is true; unconfirmed or rejected support
+   falls back per SCN-033.
+3. The 22-byte base payload registered within legacy limits (29 bytes total)
+   with a warning when scan response is unsupported, support is unconfirmed or
+   rejected, or registration is rejected.
+
+If the capability query fails, the advertiser treats extended advertising and
+scan response as unavailable, selects the 22-byte base-payload fallback within
+legacy limits, and emits a warning. `[INFERRED]`
+
+#### Registration retries and observability
+
+Backoff retries apply only to transient registration collisions under the
+existing retry policy: `org.bluez.Error.AlreadyExists` or
+`org.bluez.Error.InProgress`. Classification uses the D-Bus error name and
+property/registration context only and never matches error message text.
+Payload-size rejection is `org.bluez.Error.InvalidArguments` on a legacy
+candidate without experimental properties. Capability rejection is
+`org.bluez.Error.NotSupported`, `org.bluez.Error.NotPermitted`, or
+`org.bluez.Error.InvalidArguments`/`org.freedesktop.DBus.Error.InvalidArgs` on
+a registration carrying experimental `ScanResponseManufacturerData` or
+`SecondaryChannel`, or insufficient adapter capability (`MaxAdvLen`,
+`MaxScnRspLen`, `SupportedSecondaryChannels`). `org.bluez.Error.Failed` and
+other unrecognized errors map to `unknown`. Payload-size, capability, and
+unknown rejections do not enter a backoff retry loop; the advertiser advances
+to the next untried carrier in the order above, ending at the 22-byte
+base-payload fallback with a warning, and unknown errors advance at most once
+and are recorded as `unknown`. Adapter-not-ready (`org.bluez.Error.NotReady`)
+does not enter a backoff retry loop and does not advance carriers; it reports
+failure naming the carrier and adapter-not-ready class for the lifecycle to
+re-register after power-on. If no carrier remains, it reports registration
+failure naming the final carrier and rejection class without submitting an
+oversize legacy payload. `[INFERRED]`
+
+Fallback warnings name the base-payload fallback and its reason (capability
+query failure, scan response unsupported, or scan response rejected). Warning
+and registration-error records may include carrier, byte budget, and rejection
+class and exclude account credentials, tokens, certificates, and raw payload
+bytes. `[INFERRED]`
+
+The strategy operates on BlueZ 5.83 or newer adapter capability profiles,
+including adapters with neither extended advertising nor scan response support,
+and keeps a valid base advertisement within legacy limits in every profile.
+`[INFERRED]`
+
+The decision is recorded in `docs/decisions/007-ble-advertisement-budget.md`;
+the specification is `specs/spec-ble-advertisement.md`.
+
 ---
 
 ## 3. RFCOMM SPP control channel

@@ -22,8 +22,19 @@ use crate::protocol::{
     resolve_format_offset,
 };
 
+pub mod advertisement;
 pub mod coc_session;
 pub mod l2cap;
+
+#[allow(unused_imports)]
+pub use advertisement::{
+    AdvertisementBackend, AdvertisementCandidate, AdvertisementCarrier, AdvertiserExit,
+    AdvertiserSupervisor, BlueZAdvertisementBackend, CapabilityProfile, CapabilityQueryError,
+    FallbackReason, PowerEvent, RegistrationError, RejectionClass, SupervisorAction,
+    SupportedCapabilities, advertiser_loop, advertiser_task, carrier_order,
+    classify_registration_error, query_capability_profile, register_account_state,
+    register_candidates,
+};
 
 /// Default L2CAP PSM advertised as the device context ID (`Coc`).
 pub const DEFAULT_COC: u16 = 128;
@@ -1223,125 +1234,6 @@ pub async fn start_ble_advertise_with_account(
     Ok(())
 }
 
-/// Keep an account-bound MCF advertisement in sync with the local audio state.
-///
-/// `bluer` cannot update a registered advertisement in place, so a state change
-/// unregisters the current packet and registers a new one. A 12-hour timer
-/// refreshes the rotating account keys and re-registers the advertisement so
-/// the checksum never goes stale.
-pub async fn advertiser_task(
-    adapter: Arc<Adapter>,
-    mut key_derivation: BleKeyDerivation,
-    mut update_rx: mpsc::Receiver<AdvUpdate>,
-) -> Result<()> {
-    let bt_address = load_bt_address()?;
-    let mut audio_state = AudioState::Idle;
-    let mut buds: Option<BudsAdRecord> = None;
-    let mut handle = register_with_backoff(
-        adapter.clone(),
-        &key_derivation,
-        audio_state,
-        bt_address,
-        buds,
-    )
-    .await;
-    info!(?audio_state, "BLE advertisement started");
-
-    let rotation_period = Duration::from_secs(43_200);
-    let mut rotation_timer = tokio::time::interval_at(
-        tokio::time::Instant::now() + rotation_period,
-        rotation_period,
-    );
-
-    loop {
-        tokio::select! {
-            _ = rotation_timer.tick() => {
-                let rotated = key_derivation.refresh();
-
-                // Drop the old registration before advertising the replacement.
-                drop(handle);
-                handle = register_with_backoff(
-                    adapter.clone(),
-                    &key_derivation,
-                    audio_state,
-                    bt_address,
-                    buds,
-                )
-                .await;
-                info!(rotated, "BLE advertisement rotation refreshed");
-            }
-            next_update = update_rx.recv() => {
-                let Some(next_update) = next_update else {
-                    break;
-                };
-                let rotated = key_derivation.refresh();
-                let changed = match next_update {
-                    AdvUpdate::Audio(next_state) => {
-                        let changed = next_state != audio_state || rotated;
-                        audio_state = next_state;
-                        changed
-                    }
-                    AdvUpdate::Buds(next_buds) => {
-                        let changed = next_buds != buds || rotated;
-                        buds = next_buds;
-                        changed
-                    }
-                };
-                if !changed {
-                    continue;
-                }
-
-                // Drop the old registration before advertising the replacement.
-                drop(handle);
-                handle = register_with_backoff(
-                    adapter.clone(),
-                    &key_derivation,
-                    audio_state,
-                    bt_address,
-                    buds,
-                )
-                .await;
-                info!(?audio_state, ?buds, rotated, "BLE advertisement updated");
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Register an advertisement, retrying with capped backoff on failure.
-///
-/// [FR-015] A registration collision (the previous advertisement is still
-/// unregistering) must not end advertising for the process lifetime, so this
-/// loop keeps the task alive instead of returning the error.
-async fn register_with_backoff(
-    adapter: Arc<Adapter>,
-    key_derivation: &BleKeyDerivation,
-    audio_state: AudioState,
-    bt_address: [u8; 6],
-    buds: Option<BudsAdRecord>,
-) -> bluer::adv::AdvertisementHandle {
-    let mut delay = Duration::from_secs(1);
-    loop {
-        match advertise_account(
-            adapter.clone(),
-            key_derivation,
-            audio_state,
-            bt_address,
-            buds,
-        )
-        .await
-        {
-            Ok(handle) => return handle,
-            Err(error) => {
-                warn!("BLE advertisement registration failed ({error:#}); retrying in {delay:?}");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(60));
-            }
-        }
-    }
-}
-
 /// Load the local Bluetooth address used by the type 4 LTV hint.
 fn load_bt_address() -> Result<[u8; 6]> {
     let credentials = Credentials::load()?
@@ -1382,6 +1274,13 @@ async fn register_advertisement(
     adapter: Arc<Adapter>,
     manufacturer_data: Vec<u8>,
 ) -> Result<bluer::adv::AdvertisementHandle> {
+    // [FR-042] Never submit an oversize legacy payload to BlueZ.
+    advertisement::validate_legacy_manufacturer_payload(
+        advertisement::AdvertisementCarrier::LegacyBase,
+        manufacturer_data.len(),
+    )
+    .map_err(|rejection| anyhow::anyhow!("legacy advertisement payload rejected: {rejection}"))?;
+
     let mut mfg_map = BTreeMap::new();
     mfg_map.insert(SAMSUNG_COMPANY_ID, manufacturer_data);
 
@@ -1535,6 +1434,26 @@ pub fn build_mcf_advertisement_with_account(
     data
 }
 
+/// Build the 22-byte Samsung MCF base payload without the optional type-3
+/// Buds record. Used for the legacy base advertisement and base-payload
+/// fallback. [FR-043]
+pub fn build_mcf_base_advertisement_with_account(
+    device_type: u8,
+    audio_state: AudioState,
+    key_derivation: &BleKeyDerivation,
+    bt_address: [u8; 6],
+    coc: u16,
+) -> Vec<u8> {
+    build_mcf_advertisement_with_account(
+        device_type,
+        audio_state,
+        key_derivation,
+        bt_address,
+        coc,
+        None,
+    )
+}
+
 /// Build the plaintext advertisement before obfuscation.
 fn build_clear_advertisement(
     device_type: u8,
@@ -1593,8 +1512,12 @@ fn build_clear_advertisement(
 /// An `AP` value in `context` selects the `0x61` context header and appends the
 /// playback byte.
 ///
-/// BlueZ's D-Bus advertisement object has no scan-response field, so callers
-/// that split an extended payload must publish it through their own transport.
+/// BlueZ's plain `bluer` advertisement object exposes no scan-response field;
+/// the capability-aware advertiser publishes the full payload through a custom
+/// `org.bluez.LEAdvertisement1` object with experimental
+/// `ScanResponseManufacturerData` only when the support-confirmation predicate
+/// confirms support, and otherwise falls back to the 22-byte base payload.
+/// [FR-043]
 #[allow(dead_code)] // BlueZ has no scan-response field; extended callers publish it.
 pub fn build_mcf_scan_response(
     fingerprint_checksum: u8,
