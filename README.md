@@ -22,16 +22,49 @@ phone <---------------------------> seuil <-------------------------------------
    obfuscated LTV block. The 22-byte base payload carries the type-1 record
    with the LE CoC PSM. With connected Buds, the type-3 AD record adds the
    Buds' advertisement id and state flags, so the phone can map PSM owner to
-   Buds and target a handoff, bringing the MCF payload to 26 bytes. Seuil
-   queries the adapter's BlueZ advertising capabilities before registering and
-   never submits a legacy payload over the 31-byte legacy advertising limit
-   (24 bytes of manufacturer payload with the Flags AD present). It carries
-   the full 26-byte payload in extended advertising when confirmed available,
-   otherwise in a BlueZ scan response when confirmed available (the scan
-   response omits Flags AD; the 26-byte payload plus the 4-byte manufacturer AD
-   header is 30 bytes), and otherwise registers the 22-byte base payload within
-   legacy limits with a base-payload fallback warning. The byte budgets and
-   carrier order are in
+   Buds and target a handoff, bringing the MCF payload to 26 bytes.
+
+   Before registering, Seuil queries BlueZ-reported adapter advertising
+   capabilities on the BlueZ-owned `org.bluez.LEAdvertisingManager1` interface
+   and never submits a legacy payload over the 31-byte legacy advertising limit
+   (24 bytes of manufacturer payload with the Flags AD present). The query
+   requires `SupportedCapabilities` (`MaxAdvLen`, `MaxScnRspLen`): a missing,
+   empty, or wrong-type field fails the query for both carriers and selects the
+   base fallback. Optional `SupportedSecondaryChannels` is read separately; a
+   missing or `org.freedesktop.DBus.Error.UnknownProperty` read becomes an empty
+   list, logs a redacted notice naming only the property, keeps the query
+   successful, and leaves scan response evaluation independent. After a
+   successful query, an absent carrier-specific optional confirmation input such
+   as `SupportedSecondaryChannels` leaves only that carrier unconfirmed.
+
+   Extended advertising carries the full 26-byte payload with Flags AD in a
+   33-byte packet (3-byte Flags AD, 4-byte manufacturer AD header, 26-byte
+   payload) and is available only when that packet fits within `MaxAdvLen`
+   (exactly 33 bytes accepted, 32 bytes unavailable), `SupportedSecondaryChannels`
+   is non-empty, the running bluetoothd version is at or above 5.83 (read from
+   the `org.bluez` bus-name PID), and BlueZ experimental mode is enabled
+   (`-E` or `--experimental` on the bluetoothd process). Scan response carries
+   the full 26-byte payload without Flags AD in a 30-byte manufacturer AD entry
+   within 31 bytes, and is available only when
+   `SupportedCapabilities.MaxScnRspLen >= 30`, the running bluetoothd version
+   is at or above 5.83, and BlueZ experimental mode is enabled. BlueZ exposes
+   no server-side D-Bus property that confirms client-side
+   `ScanResponseManufacturerData` or `SecondaryChannel` support, and Seuil
+   does not probe `org.bluez.LEAdvertisement1`. Missing
+   `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and
+   `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files
+   are inconclusive evidence, not proof the properties are absent.
+
+   Seuil tries carriers in order: extended advertising, BlueZ scan response,
+   then the 22-byte base payload within legacy limits (29 bytes total) with a
+   base-payload fallback warning. The base fallback is reached when scan
+   response is unsupported, support is unconfirmed (including BlueZ
+   experimental mode off), the capability query fails, or registration is
+   rejected after carrier-order advancement. It applies only when no confirmed
+   carrier can carry the full 26-byte payload, and the 22-byte base payload
+   remains valid without experimental mode. Logs record the carrier, budget,
+   and reason only, with no payload bytes, account data, or credentials. The
+   byte budgets and carrier order are in
    [`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md) section 2.12.
 2. **Channel.** The phone's `mcfds` app opens an LE Credit-Based CoC on that
    PSM. Seuil authenticates with the 3-message Samsung account handshake
@@ -256,9 +289,11 @@ targets, so it stays active when you switch between Gaming Mode and Desktop
 Mode, and it starts on a pure Gaming Mode boot.
 
 Setup prints an optional BlueZ experimental drop-in but writes nothing under
-`/etc` unless you pass `--install-bluez-dropin`. The current code path does not
-need it. If you install it, SteamOS 3.6 and newer keep `/etc` files only when
-they are in its migration allowlist, so add an entry such as
+`/etc` unless you pass `--install-bluez-dropin`. BlueZ experimental mode (`-E`
+or `--experimental`) is required for the extended advertising and scan-response
+carriers; without it the 22-byte base-payload fallback remains valid. If you
+install the drop-in, SteamOS 3.6 and newer keep `/etc` files only when they are
+in its migration allowlist, so add an entry such as
 `systemd/system/bluetooth.service.d/override.conf` to
 `/etc/atomic-update.conf.d/` or the override is dropped on the next OS update.
 
@@ -273,10 +308,13 @@ blocking check failed (the line names the next action), and 2 means doctor
 itself failed. Blocking checks are BlueZ reachability, adapter power, the
 PipeWire socket, credentials, and an observed CoC PSM. The bluetoothd
 experimental flag, the user unit state, and SteamOS detection are advisory and
-never change the exit code. When the daemon's CoC channel is active, the
-`coc-psm` check reports pass with an active-channel note and skips the second
-connect probe; it fails only when no channel is active and the connect probe
-fails.
+never change the exit code. The `experimental` line reports whether bluetoothd
+runs with `-E` or `--experimental`, which is required for the extended
+advertising and scan-response carriers; without experimental mode the 22-byte
+base-payload fallback remains valid and keeps the base advertisement within
+legacy limits. When the daemon's CoC channel is active, the `coc-psm` check
+reports pass with an active-channel note and skips the second connect probe; it
+fails only when no channel is active and the connect probe fails.
 
 ## Usage
 
@@ -323,8 +361,8 @@ AES-256-GCM encrypted with a local key.
 | SDP warning at startup | `sdptool` is missing; optional, the daemon continues. Install `bluez-deprecated-tools` on Arch, `bluez` on Debian/Ubuntu, or `bluez-deprecated` on Fedora to restore the check |
 | `could not read the address of hci0` | Pass the adapter MAC: `seuil setup --bt-address XX:XX:XX:XX:XX:XX` |
 | `userKeyDecrypt fail` on the phone | Re-enroll: `seuil setup --reauth` (the account key no longer matches) |
-| `base-payload fallback` warning in daemon log | The full 26-byte MCF payload with the connected Buds type-3 record could not be carried, so Seuil registered the 22-byte base payload within legacy limits. Extended advertising or scan response was unsupported, support was unconfirmed, or registration was rejected; the type-1 PSM record is still advertised. Check BlueZ is 5.83 or newer and review the capability warning in the log |
-| `Ctx={lost}` in phone logs | The advertisement type-1/type-3 records are malformed or the phone has not scanned yet; confirm the daemon registered the full 26-byte payload. If the log shows the base-payload fallback warning, the 22-byte base payload was registered because the full payload could not be carried, so the phone has no type-3 Buds record |
+| `base-payload fallback` warning in daemon log | The full 26-byte MCF payload with the connected Buds type-3 record could not be carried, so Seuil registered the 22-byte base payload within legacy limits. The fallback is reached when scan response is unsupported, support is unconfirmed (BlueZ older than 5.83, BlueZ experimental mode off, or a missing adapter capability), the capability query fails (for example missing, empty, or wrong-type `SupportedCapabilities`), or registration is rejected after carrier-order advancement reaches the base-payload fallback. The 22-byte base payload remains valid without experimental mode, and the type-1 PSM record is still advertised. Check BlueZ is 5.83 or newer, enable BlueZ experimental mode (`-E` or `--experimental`) for the extended and scan-response carriers, and review the capability warning in the log |
+| `Ctx={lost}` in phone logs | The advertisement type-1/type-3 records are malformed or the phone has not scanned yet; confirm the daemon registered the full 26-byte payload. If the log shows the base-payload fallback warning, the 22-byte base payload was registered because no confirmed carrier could carry the full payload, so the phone has no type-3 Buds record |
 | `os error 107` / `104` on the CoC | The phone closed the app-side socket; check the phone's `mcfds` logcat, then the keepalive and reconnect ticks in the daemon log |
 | `CONTINUITY_MSG_SPP NOT found on phone` | The phone is not exposing the Continuity SPP service yet; see the phone checklist below |
 | Buds never move | BlueZ must see the Buds as paired; the phone must be unlocked once after boot for Auto Switch |

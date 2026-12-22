@@ -41,9 +41,11 @@ fn resolve_bluetoothd() -> Option<&'static str> {
         .find(|candidate| executable_file(Path::new(candidate)))
 }
 
-/// Builds the optional drop-in that starts the resolved bluetoothd with the
-/// experimental interfaces. The current code path does not need it, so it is
-/// printed and only installed behind `--install-bluez-dropin`.
+/// Builds the optional drop-in that starts the resolved bluetoothd with BlueZ
+/// experimental mode. Experimental mode is required for the extended
+/// advertising and scan-response carriers; the 22-byte base-payload fallback
+/// remains valid without it. The drop-in is printed and only installed behind
+/// `--install-bluez-dropin`. [FR-005][FR-043][FR-046]
 fn bluez_dropin(bluetoothd: &str) -> String {
     format!(
         "# The ExecStart path below was detected on this system at setup time; edit it\n\
@@ -52,6 +54,56 @@ fn bluez_dropin(bluetoothd: &str) -> String {
          ExecStart=\n\
          ExecStart={bluetoothd} -E\n"
     )
+}
+
+/// User-facing guidance for the optional BlueZ experimental drop-in.
+///
+/// [FR-005][FR-043][FR-046] Builds the guidance text without touching `/etc` so
+/// setup tests can assert the wording without capturing stdout.
+pub fn bluez_dropin_guidance_text(bluetoothd: Option<&str>) -> String {
+    let mut text = String::from(
+        "\nOptional BlueZ experimental mode (required for extended advertising and scan-response carriers)\n\
+         BlueZ experimental mode (`-E` or `--experimental`) is required for the extended advertising and \
+         scan-response carriers. \
+         Without experimental mode, the 22-byte base-payload fallback remains valid and keeps the base \
+         advertisement within legacy limits.\n",
+    );
+    match bluetoothd {
+        Some(bluetoothd) => {
+            let dropin = bluez_dropin(bluetoothd);
+            for line in dropin.lines() {
+                text.push_str("  ");
+                text.push_str(line);
+                text.push('\n');
+            }
+            let path = config::config_dir().join("bluetooth-override.conf");
+            text.push_str("\nInstall the drop-in with:\n");
+            text.push_str(&format!(
+                "  sudo install -Dm644 {} {BLUEZ_DROPIN_PATH}\n",
+                path.display()
+            ));
+            text.push_str("  sudo systemctl daemon-reload\n");
+            text.push_str("  sudo systemctl restart bluetooth\n");
+            text.push_str(
+                "\nSteamOS 3.6 and newer migrate /etc by allowlist only. Add an entry such as\n  \
+                 systemd/system/bluetooth.service.d/override.conf\nto /etc/atomic-update.conf.d/ (for \
+                 example /etc/atomic-update.conf.d/seuil-bluez.conf), or the override is dropped on the \
+                 next OS update.\n",
+            );
+            text.push_str(
+                "\nNothing is written under /etc unless `seuil setup --install-bluez-dropin` is passed.\n",
+            );
+        }
+        None => {
+            let candidates = BLUEZD_CANDIDATES.join(", ");
+            text.push_str(&format!(
+                "No bluetoothd executable was found at {candidates}. A drop-in whose ExecStart \
+                 names a nonexistent binary would stop bluetoothd, so none was written; locate \
+                 your distribution's bluetoothd before installing the drop-in.\n"
+            ));
+        }
+    }
+    text
 }
 
 fn write_dropin(config_dir: &Path, dropin: &str) -> Result<PathBuf> {
@@ -214,6 +266,14 @@ async fn ensure_enrolled(cli: &Cli, reauth: bool) -> Result<()> {
     Ok(())
 }
 
+/// Strips C0/C1 control characters (including ESC) from a device-controlled
+/// name so the setup picker cannot emit terminal escape sequences.
+fn sanitize_device_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
 /// Lists paired BlueZ devices with a likely role.
 async fn paired_devices(adapter_name: &str) -> Result<Vec<PairedDevice>> {
     let session = bluer::Session::new().await?;
@@ -228,8 +288,8 @@ async fn paired_devices(adapter_name: &str) -> Result<Vec<PairedDevice>> {
         if !device.is_paired().await.unwrap_or(false) {
             continue;
         }
-        let alias = device.alias().await.unwrap_or_default();
-        let name = device.name().await.ok().flatten().unwrap_or_default();
+        let alias = sanitize_device_label(&device.alias().await.unwrap_or_default());
+        let name = sanitize_device_label(&device.name().await.ok().flatten().unwrap_or_default());
         let label = if !alias.is_empty() { alias } else { name };
         let class = device.class().await.unwrap_or(None);
         devices.push(PairedDevice {
@@ -363,20 +423,13 @@ pub(crate) fn systemd_quote_argument(argument: &str) -> String {
     quoted
 }
 
-/// Prints the optional BlueZ drop-in and installs it only when asked. [FR-005]
+/// Prints the optional BlueZ drop-in and installs it only when asked.
+/// [FR-005][FR-043][FR-046]
 fn print_bluez_dropin(install: bool) -> Result<()> {
-    println!(
-        "\nOptional BlueZ experimental interfaces (advisory: the current code path does not \
-         need them)"
-    );
     let Some(bluetoothd) = resolve_bluetoothd() else {
-        let candidates = BLUEZD_CANDIDATES.join(", ");
-        println!(
-            "No bluetoothd executable was found at {candidates}. A drop-in whose ExecStart \
-             names a nonexistent binary would stop bluetoothd, so none was written; locate \
-             your distribution's bluetoothd before installing the drop-in."
-        );
+        print!("{}", bluez_dropin_guidance_text(None));
         if install {
+            let candidates = BLUEZD_CANDIDATES.join(", ");
             anyhow::bail!(
                 "--install-bluez-dropin was passed but no bluetoothd executable was found at \
                  {candidates}; install the drop-in manually with the correct ExecStart path"
@@ -386,28 +439,9 @@ fn print_bluez_dropin(install: bool) -> Result<()> {
     };
     let dropin = bluez_dropin(bluetoothd);
     let path = write_dropin(&config::try_config_dir()?, &dropin)?;
-
-    for line in dropin.lines() {
-        println!("  {line}");
-    }
-    println!("\nInstall the drop-in with:");
-    println!(
-        "  sudo install -Dm644 {} {BLUEZ_DROPIN_PATH}",
-        path.display()
-    );
-    println!("  sudo systemctl daemon-reload");
-    println!("  sudo systemctl restart bluetooth");
-    println!(
-        "\nSteamOS 3.6 and newer migrate /etc by allowlist only. Add an entry such as\n  \
-         systemd/system/bluetooth.service.d/override.conf\nto /etc/atomic-update.conf.d/ (for \
-         example /etc/atomic-update.conf.d/seuil-bluez.conf), or the override is dropped on the \
-         next OS update."
-    );
+    print!("{}", bluez_dropin_guidance_text(Some(bluetoothd)));
 
     if !install {
-        println!(
-            "Nothing was written under /etc. Re-run `seuil setup --install-bluez-dropin` to apply it."
-        );
         return Ok(());
     }
 

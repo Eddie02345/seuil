@@ -1555,3 +1555,79 @@ fn ownership_and_route_records_are_observable_bounded_and_credential_free() {
         }
     }
 }
+
+// --- Setup guidance for BlueZ experimental mode -----------------------------
+
+// [SCN-050 | spec-ble-advertisement | FR-043 | FR-046 | UR-013 | BR-009 |
+// SC-109 | TC-007 | BT-008]
+// GIVEN a user reads setup guidance, WHEN they inspect the experimental mode
+// text, THEN it mentions enabling BlueZ experimental mode for extended
+// advertising and scan-response carriers and states the 22-byte base-payload
+// fallback remains valid without experimental mode.
+#[test]
+fn bluez_dropin_guidance_mentions_experimental_carriers_and_base_fallback() {
+    for bluetoothd in [Some("/usr/lib/bluetooth/bluetoothd"), None] {
+        let text = setup::bluez_dropin_guidance_text(bluetoothd);
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            lower.contains("experimental mode"),
+            "guidance must mention experimental mode: {text}"
+        );
+        assert!(
+            text.contains("-E") && text.contains("--experimental"),
+            "guidance must name -E and --experimental: {text}"
+        );
+        assert!(
+            lower.contains("extended advertising"),
+            "guidance must mention extended advertising: {text}"
+        );
+        assert!(
+            lower.contains("scan-response") || lower.contains("scan response"),
+            "guidance must mention scan-response carriers: {text}"
+        );
+        assert!(
+            lower.contains("22-byte"),
+            "guidance must name the 22-byte base payload: {text}"
+        );
+        assert!(
+            lower.contains("base-payload fallback") || lower.contains("base payload fallback"),
+            "guidance must name the base-payload fallback: {text}"
+        );
+        assert!(
+            lower.contains("remains valid") && lower.contains("without experimental mode"),
+            "guidance must state the base fallback remains valid without experimental mode: {text}"
+        );
+        assert!(
+            !lower.contains("not required for the current code path"),
+            "guidance must not claim experimental mode is unused: {text}"
+        );
+    }
+
+    let installed = setup::bluez_dropin_guidance_text(Some("/usr/lib/bluetooth/bluetoothd"));
+    assert!(installed.contains("ExecStart="), "got {installed}");
+    let exec_line = installed
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("ExecStart=") && line.contains(" -E"))
+        .unwrap_or_else(|| {
+            panic!("drop-in guidance must include an ExecStart= line with -E: {installed}")
+        });
+    assert!(
+        exec_line.contains("/usr/lib/bluetooth/bluetoothd"),
+        "drop-in ExecStart must run bluetoothd with -E: {exec_line}"
+    );
+    assert!(
+        installed.contains("sudo install -Dm644"),
+        "guidance must show the optional drop-in install command: {installed}"
+    );
+    assert!(
+        installed.to_ascii_lowercase().contains("steamos"),
+        "guidance must keep the SteamOS note: {installed}"
+    );
+
+    let missing = setup::bluez_dropin_guidance_text(None);
+    assert!(
+        missing.contains("No bluetoothd executable was found"),
+        "missing-bluetoothd guidance must stay explicit: {missing}"
+    );
+}
