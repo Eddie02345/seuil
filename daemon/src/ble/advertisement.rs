@@ -69,36 +69,45 @@ pub fn advertising_manager_path(adapter_name: &str) -> String {
 pub const SECONDARY_CHANNEL_PROPERTY: &str = "SecondaryChannel";
 pub const SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY: &str = "ScanResponseManufacturerData";
 
+/// D-Bus error name returned when an optional BlueZ property is unknown.
+const UNKNOWN_PROPERTY_ERROR: &str = "org.freedesktop.DBus.Error.UnknownProperty";
+
+/// Requirement key for the optional `SupportedSecondaryChannels` property.
+const SUPPORTED_SECONDARY_CHANNELS_PROPERTY: &str = "SupportedSecondaryChannels";
+
 /// Initial delay for transient-collision retries under the existing policy.
 pub const REGISTRATION_BACKOFF_START: Duration = Duration::from_secs(1);
 /// Maximum delay for transient-collision retries.
 pub const REGISTRATION_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-/// Result of reading installed BlueZ interface data for the client
-/// `org.bluez.LEAdvertisement1` interface. [FR-043]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InterfaceProbeResult {
-    /// Installed BlueZ interface data was found and parsed.
-    Confirmed,
-    /// No readable installed interface data exists, so support is unconfirmed.
-    #[default]
-    Unconfirmed,
+/// Runtime evidence about the running BlueZ daemon used for experimental
+/// carrier confirmation. [FR-042][FR-043]
+///
+/// Installed D-Bus XML presence is recorded only as inconclusive evidence; the
+/// running bluetoothd PID, version, and experimental mode are collected from
+/// the `org.bluez` bus name and `/proc`. Unreadable evidence maps to
+/// conservative defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuntimeBlueZEvidence {
+    pub bluetoothd_pid: Option<u32>,
+    pub bluetoothd_version: Option<String>,
+    pub experimental_mode: bool,
+    pub installed_xml_files_present: bool,
 }
 
 /// BlueZ adapter advertising capabilities probed before registration.
 ///
-/// [FR-042] The BlueZ version and installed interface data feed the explicit
-/// support-confirmation predicate for the experimental properties. BlueZ 5.83
-/// availability remains `[NEEDS VALIDATION]`; unconfirmed support treats the
-/// experimental carrier as unavailable.
+/// [FR-042] The parsed adapter capabilities and runtime BlueZ evidence feed the
+/// explicit support-confirmation predicate for the experimental properties.
+/// BlueZ 5.83 availability remains `[NEEDS VALIDATION]`; unconfirmed support
+/// treats the experimental carrier as unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SupportedCapabilities {
     pub max_adv_len: u8,
     pub max_scn_rsp_len: u8,
     pub supported_secondary_channels: Vec<String>,
-    pub bluez_version: Option<String>,
-    pub interface_probe: InterfaceProbeResult,
-    pub interface_properties: Vec<String>,
+    pub optional_property_missing: bool,
+    pub runtime_evidence: RuntimeBlueZEvidence,
 }
 
 /// Recorded capability profile used for carrier selection.
@@ -106,6 +115,7 @@ pub struct SupportedCapabilities {
 pub struct CapabilityProfile {
     pub capabilities: SupportedCapabilities,
     pub query_succeeded: bool,
+    pub experimental_mode_enabled: bool,
     pub secondary_channel_confirmed: bool,
     pub scan_response_manufacturer_data_confirmed: bool,
     pub extended_advertising_available: bool,
@@ -120,11 +130,11 @@ impl CapabilityProfile {
                 max_adv_len: LEGACY_ADV_MAX_LEN as u8,
                 max_scn_rsp_len: 0,
                 supported_secondary_channels: Vec::new(),
-                bluez_version: None,
-                interface_probe: InterfaceProbeResult::Unconfirmed,
-                interface_properties: Vec::new(),
+                optional_property_missing: false,
+                runtime_evidence: RuntimeBlueZEvidence::default(),
             },
             query_succeeded: false,
+            experimental_mode_enabled: false,
             secondary_channel_confirmed: false,
             scan_response_manufacturer_data_confirmed: false,
             extended_advertising_available: false,
@@ -134,20 +144,39 @@ impl CapabilityProfile {
 
     /// Build a profile from a successful capability query. [FR-042][FR-043]
     pub fn from_capabilities(capabilities: SupportedCapabilities) -> Self {
-        let secondary_channel_confirmed =
-            confirm_experimental_property(&capabilities, SECONDARY_CHANNEL_PROPERTY);
-        let scan_response_manufacturer_data_confirmed =
-            confirm_experimental_property(&capabilities, SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY);
-        let extended_advertising_available = (capabilities.max_adv_len as usize)
-            > LEGACY_ADV_MAX_LEN
+        let evidence = &capabilities.runtime_evidence;
+        let secondary_channel_confirmed = confirm_experimental_property(
+            evidence.bluetoothd_version.as_deref(),
+            evidence.experimental_mode,
+            Some(capabilities.max_scn_rsp_len),
+            &capabilities.supported_secondary_channels,
+            SECONDARY_CHANNEL_PROPERTY,
+        );
+        let scan_response_manufacturer_data_confirmed = confirm_experimental_property(
+            evidence.bluetoothd_version.as_deref(),
+            evidence.experimental_mode,
+            Some(capabilities.max_scn_rsp_len),
+            &capabilities.supported_secondary_channels,
+            SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY,
+        );
+        // [FR-043] The 33-byte extended packet (Flags AD, manufacturer AD
+        // header, and the full 26-byte payload) must fit within MaxAdvLen.
+        let extended_advertising_available = validate_extended_manufacturer_payload(
+            AdvertisementCarrier::Extended,
+            FULL_PAYLOAD_LEN,
+            capabilities.max_adv_len,
+        )
+        .is_ok()
             && !capabilities.supported_secondary_channels.is_empty()
             && secondary_channel_confirmed;
         let scan_response_available = (capabilities.max_scn_rsp_len as usize)
             >= SCAN_RESPONSE_FULL_ENTRY_LEN
             && scan_response_manufacturer_data_confirmed;
+        let experimental_mode_enabled = evidence.experimental_mode;
         Self {
             capabilities,
             query_succeeded: true,
+            experimental_mode_enabled,
             secondary_channel_confirmed,
             scan_response_manufacturer_data_confirmed,
             extended_advertising_available,
@@ -165,23 +194,134 @@ pub fn parse_bluez_version(version: &str) -> Option<(u16, u16)> {
     Some((major, minor))
 }
 
+/// Extract the version token from `/proc/<pid>/exe --version` output.
+///
+/// Returns the trimmed last whitespace token only when `parse_bluez_version`
+/// accepts it; empty or unparseable output yields `None`.
+pub fn parse_bluetoothd_version_output(output: &str) -> Option<String> {
+    let token = output.split_whitespace().last()?;
+    parse_bluez_version(token)?;
+    Some(token.to_owned())
+}
+
+/// Whether bluetoothd's runtime command line enables BlueZ experimental mode.
+///
+/// Splits NUL-separated arguments, skips argv[0], and matches only exact `-E`
+/// or `--experimental` arguments. Empty or unreadable cmdline maps to false.
+pub fn experimental_flag_in_cmdline(cmdline: &[u8]) -> bool {
+    cmdline
+        .split(|byte| *byte == 0)
+        .skip(1)
+        .any(|argument| argument == b"-E" || argument == b"--experimental")
+}
+
+/// Build runtime BlueZ evidence from probed process inputs. [FR-042]
+pub fn runtime_bluez_evidence(
+    bluetoothd_pid: Option<u32>,
+    version_output: Option<&str>,
+    cmdline: Option<&[u8]>,
+    installed_xml_files_present: bool,
+) -> RuntimeBlueZEvidence {
+    RuntimeBlueZEvidence {
+        bluetoothd_pid,
+        bluetoothd_version: version_output.and_then(parse_bluetoothd_version_output),
+        experimental_mode: cmdline.is_some_and(experimental_flag_in_cmdline),
+        installed_xml_files_present,
+    }
+}
+
 /// Explicit support-confirmation predicate for experimental properties.
 ///
-/// [FR-043] Confirmation requires both a parsed BlueZ version at or above the
-/// 5.83 compatibility baseline and the installed interface data listing the
-/// property. D-Bus acceptance of a property is not confirmation.
-pub fn confirm_experimental_property(capabilities: &SupportedCapabilities, property: &str) -> bool {
-    let version_confirmed = capabilities
-        .bluez_version
-        .as_deref()
+/// [FR-043] Confirmation requires all three runtime inputs: a parsed BlueZ
+/// version at or above the 5.83 compatibility baseline, BlueZ experimental mode
+/// enabled, and BlueZ-reported adapter capabilities for the requested property
+/// (`MaxScnRspLen >= 30` for scan response, non-empty
+/// `SupportedSecondaryChannels` for extended advertising). Installed XML file
+/// presence is inconclusive and D-Bus acceptance of a property is not
+/// confirmation.
+pub fn confirm_experimental_property(
+    bluetoothd_version: Option<&str>,
+    experimental_mode: bool,
+    max_scn_rsp_len: Option<u8>,
+    supported_secondary_channels: &[String],
+    property: &str,
+) -> bool {
+    let version_confirmed = bluetoothd_version
         .and_then(parse_bluez_version)
         .is_some_and(|(major, minor)| (major, minor) >= (5, 83));
-    let interface_confirmed = capabilities.interface_probe == InterfaceProbeResult::Confirmed
-        && capabilities
-            .interface_properties
-            .iter()
-            .any(|candidate| candidate == property);
-    version_confirmed && interface_confirmed
+    if !version_confirmed || !experimental_mode {
+        return false;
+    }
+    match property {
+        SECONDARY_CHANNEL_PROPERTY => !supported_secondary_channels.is_empty(),
+        SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY => {
+            max_scn_rsp_len.is_some_and(|len| len as usize >= SCAN_RESPONSE_FULL_ENTRY_LEN)
+        }
+        _ => false,
+    }
+}
+
+/// Parse the required `SupportedCapabilities` dictionary entries.
+///
+/// [FR-042] `MaxAdvLen` and `MaxScnRspLen` must be present and carry a D-Bus
+/// byte (`y`); a missing, empty, or wrong-typed entry fails the capability
+/// query for both carriers.
+pub fn parse_required_capabilities(
+    properties: &HashMap<String, zbus::zvariant::OwnedValue>,
+) -> Result<(u8, u8), CapabilityQueryError> {
+    let max_adv_len = required_capability_byte(properties, "MaxAdvLen")?;
+    let max_scn_rsp_len = required_capability_byte(properties, "MaxScnRspLen")?;
+    Ok((max_adv_len, max_scn_rsp_len))
+}
+
+fn required_capability_byte(
+    properties: &HashMap<String, zbus::zvariant::OwnedValue>,
+    key: &str,
+) -> Result<u8, CapabilityQueryError> {
+    let Some(value) = properties.get(key) else {
+        return Err(CapabilityQueryError::new(format!("invalid_{key}")));
+    };
+    match &**value {
+        zbus::zvariant::Value::U8(byte) => Ok(*byte),
+        _ => Err(CapabilityQueryError::new(format!("invalid_{key}"))),
+    }
+}
+
+/// Map the optional `SupportedSecondaryChannels` property read onto a channel
+/// list and a missing-property notice flag.
+///
+/// [FR-042] A missing property or an `UnknownProperty` read error becomes an
+/// empty list with the notice flag set while the capability query stays
+/// successful. A present `as` array ignores empty or blank entries and clears
+/// the notice. Wrong-typed values and any other read error fail the query.
+pub fn parse_supported_secondary_channels(
+    value: Option<&zbus::zvariant::OwnedValue>,
+    read_error_name: Option<&str>,
+) -> Result<(Vec<String>, bool), CapabilityQueryError> {
+    if let Some(error_name) = read_error_name {
+        if error_name == UNKNOWN_PROPERTY_ERROR {
+            return Ok((Vec::new(), true));
+        }
+        return Err(CapabilityQueryError::new(error_name));
+    }
+    let Some(value) = value else {
+        return Ok((Vec::new(), true));
+    };
+    if value.value_signature().to_string() != "as" {
+        return Err(CapabilityQueryError::new(
+            "invalid_SupportedSecondaryChannels",
+        ));
+    }
+    let owned = value
+        .try_clone()
+        .map_err(|_| CapabilityQueryError::new("invalid_SupportedSecondaryChannels"))?;
+    let entries = Vec::<String>::try_from(owned)
+        .map_err(|_| CapabilityQueryError::new("invalid_SupportedSecondaryChannels"))?;
+    let channels = entries
+        .into_iter()
+        .filter(|entry| !entry.trim().is_empty())
+        .collect();
+    Ok((channels, false))
 }
 
 /// Byte usage for a candidate advertisement.
@@ -484,13 +624,22 @@ impl fmt::Display for RegistrationError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityQueryError {
     pub error_name: String,
+    /// Runtime BlueZ evidence collected before parsing, when collection ran.
+    pub runtime_evidence: Option<RuntimeBlueZEvidence>,
 }
 
 impl CapabilityQueryError {
     pub fn new(error_name: impl Into<String>) -> Self {
         Self {
             error_name: error_name.into(),
+            runtime_evidence: None,
         }
+    }
+
+    /// Attach the runtime BlueZ evidence collected before this failure.
+    pub fn with_runtime_evidence(mut self, runtime_evidence: RuntimeBlueZEvidence) -> Self {
+        self.runtime_evidence = Some(runtime_evidence);
+        self
     }
 }
 
@@ -717,29 +866,69 @@ pub async fn query_capability_profile<B: AdvertisementBackend>(backend: &B) -> C
     match backend.query_capabilities().await {
         Ok(capabilities) => {
             let profile = CapabilityProfile::from_capabilities(capabilities);
+            let evidence = &profile.capabilities.runtime_evidence;
+            let max_scn_rsp_len_sufficient =
+                (profile.capabilities.max_scn_rsp_len as usize) >= SCAN_RESPONSE_FULL_ENTRY_LEN;
+            let supported_secondary_channels_present =
+                !profile.capabilities.supported_secondary_channels.is_empty();
             info!(
                 event = "advertisement.capability",
                 query_succeeded = true,
                 max_adv_len = profile.capabilities.max_adv_len,
                 max_scn_rsp_len = profile.capabilities.max_scn_rsp_len,
-                secondary_channels = profile.capabilities.supported_secondary_channels.len(),
+                supported_secondary_channels = profile.capabilities.supported_secondary_channels.len(),
+                max_scn_rsp_len_sufficient = max_scn_rsp_len_sufficient,
+                supported_secondary_channels_present = supported_secondary_channels_present,
+                optional_property_missing = profile.capabilities.optional_property_missing,
+                bluetoothd_pid = ?evidence.bluetoothd_pid,
+                bluetoothd_version = ?evidence.bluetoothd_version,
+                experimental_mode = evidence.experimental_mode,
+                experimental_mode_enabled = profile.experimental_mode_enabled,
+                installed_xml_files_present = evidence.installed_xml_files_present,
                 secondary_channel_confirmed = profile.secondary_channel_confirmed,
                 scan_response_manufacturer_data_confirmed =
                     profile.scan_response_manufacturer_data_confirmed,
-                interface_probe = ?profile.capabilities.interface_probe,
                 extended_available = profile.extended_advertising_available,
                 scan_response_available = profile.scan_response_available,
                 "Queried BlueZ advertising capabilities"
             );
+            if profile.capabilities.optional_property_missing {
+                warn!(
+                    event = "advertisement.optional_property",
+                    property = SUPPORTED_SECONDARY_CHANNELS_PROPERTY,
+                    reason = "missing_or_unknown_property",
+                    "Optional BlueZ advertising capability property unavailable; using an empty list"
+                );
+            }
             profile
         }
         Err(error) => {
             let profile = CapabilityProfile::conservative();
+            let collected = error.runtime_evidence.is_some();
+            let defaults = RuntimeBlueZEvidence::default();
+            let evidence = error.runtime_evidence.as_ref().unwrap_or(&defaults);
+            let runtime_evidence_status = if collected {
+                "collected"
+            } else {
+                "not_collected"
+            };
+            let max_scn_rsp_len: Option<u8> = None;
+            let supported_secondary_channels = 0usize;
             warn!(
                 event = "advertisement.capability",
                 query_succeeded = false,
                 error_name = %error.error_name,
-                interface_probe = ?InterfaceProbeResult::Unconfirmed,
+                runtime_evidence_collected = collected,
+                runtime_evidence_status = runtime_evidence_status,
+                bluetoothd_pid = ?evidence.bluetoothd_pid,
+                bluetoothd_version = ?evidence.bluetoothd_version,
+                experimental_mode = evidence.experimental_mode,
+                experimental_mode_enabled = false,
+                installed_xml_files_present = evidence.installed_xml_files_present,
+                max_scn_rsp_len = ?max_scn_rsp_len,
+                supported_secondary_channels = supported_secondary_channels,
+                secondary_channel_confirmed = false,
+                scan_response_manufacturer_data_confirmed = false,
                 extended_available = false,
                 scan_response_available = false,
                 "Capability query failed; using conservative advertisement profile"
@@ -1265,26 +1454,39 @@ impl AdvertisementBackend for BlueZAdvertisementBackend {
         .await
         .map_err(|error| capability_error_from_zbus(&error))?;
 
+        let runtime_evidence = probe_runtime_bluez_evidence(&connection).await;
+
         let capabilities: HashMap<String, zbus::zvariant::OwnedValue> = proxy
             .get_property("SupportedCapabilities")
             .await
-            .map_err(|error| capability_error_from_zbus(&error))?;
-        let max_adv_len = extract_u8_capability(&capabilities, "MaxAdvLen")?;
-        let max_scn_rsp_len = extract_u8_capability(&capabilities, "MaxScnRspLen")?;
-        let supported_secondary_channels: Vec<String> = proxy
-            .get_property("SupportedSecondaryChannels")
+            .map_err(|error| {
+                capability_error_from_zbus(&error).with_runtime_evidence(runtime_evidence.clone())
+            })?;
+        let (max_adv_len, max_scn_rsp_len) = parse_required_capabilities(&capabilities)
+            .map_err(|error| error.with_runtime_evidence(runtime_evidence.clone()))?;
+        let (secondary_value, secondary_error_name) = match proxy
+            .get_property::<zbus::zvariant::OwnedValue>(SUPPORTED_SECONDARY_CHANNELS_PROPERTY)
             .await
-            .map_err(|error| capability_error_from_zbus(&error))?;
-        let bluez_version = probe_bluez_version().await;
-        let interface = probe_installed_le_advertisement_interface().await;
+        {
+            Ok(value) => (Some(value), None),
+            Err(error) => (
+                None,
+                Some(zbus_error_name(&error).unwrap_or_else(|| "probe_failed".to_owned())),
+            ),
+        };
+        let (supported_secondary_channels, optional_property_missing) =
+            parse_supported_secondary_channels(
+                secondary_value.as_ref(),
+                secondary_error_name.as_deref(),
+            )
+            .map_err(|error| error.with_runtime_evidence(runtime_evidence.clone()))?;
 
         Ok(SupportedCapabilities {
             max_adv_len,
             max_scn_rsp_len,
             supported_secondary_channels,
-            bluez_version,
-            interface_probe: interface.probe,
-            interface_properties: interface.properties,
+            optional_property_missing,
+            runtime_evidence,
         })
     }
 
@@ -1399,74 +1601,40 @@ impl ScanResponseAdvertisement {
     }
 }
 
-fn extract_u8_capability(
-    capabilities: &HashMap<String, zbus::zvariant::OwnedValue>,
-    key: &str,
-) -> Result<u8, CapabilityQueryError> {
-    let value = capabilities
-        .get(key)
-        .ok_or_else(|| CapabilityQueryError::new(format!("missing_{key}")))?;
-    if let Ok(value) = u8::try_from(value) {
-        return Ok(value);
-    }
-    if let Ok(value) = u16::try_from(value) {
-        return u8::try_from(value)
-            .map_err(|_| CapabilityQueryError::new(format!("invalid_{key}")));
-    }
-    if let Ok(value) = u32::try_from(value) {
-        return u8::try_from(value)
-            .map_err(|_| CapabilityQueryError::new(format!("invalid_{key}")));
-    }
-    Err(CapabilityQueryError::new(format!("invalid_{key}")))
-}
-
-/// Installed BlueZ D-Bus XML interface locations that may carry the client
-/// `org.bluez.LEAdvertisement1` interface definition. Text API documentation
-/// has no deterministic full property table, so it is not parsed; without an
-/// XML interface definition the experimental properties stay unconfirmed.
+/// Installed BlueZ D-Bus XML interface locations recorded only as inconclusive
+/// evidence. Missing or present XML files neither confirm nor deny client-side
+/// experimental property support; running BlueZ evidence drives confirmation.
 const INSTALLED_BLUEZ_INTERFACE_FILES: &[&str] = &[
     "/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml",
     "/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml",
 ];
 
-struct InstalledInterfaceProbe {
-    probe: InterfaceProbeResult,
-    properties: Vec<String>,
-}
-
-async fn probe_installed_le_advertisement_interface() -> InstalledInterfaceProbe {
+async fn installed_xml_files_present() -> bool {
     for path in INSTALLED_BLUEZ_INTERFACE_FILES {
-        let Ok(content) = tokio::fs::read_to_string(path).await else {
-            continue;
-        };
-        let properties = parse_bluez_interface_definition(&content);
-        if !properties.is_empty() {
-            return InstalledInterfaceProbe {
-                probe: InterfaceProbeResult::Confirmed,
-                properties,
-            };
+        if tokio::fs::metadata(path).await.is_ok() {
+            return true;
         }
     }
-    InstalledInterfaceProbe {
-        probe: InterfaceProbeResult::Unconfirmed,
-        properties: Vec::new(),
-    }
+    false
 }
 
 /// Parse installed BlueZ D-Bus XML data for the client
 /// `org.bluez.LEAdvertisement1` property list. Returns an empty list when the
 /// interface definition or its properties are absent.
+#[allow(dead_code)] // Pure XML parsing seam used by tests; inconclusive for support decisions.
 pub fn parse_bluez_interface_definition(content: &str) -> Vec<String> {
     parse_le_advertisement_interface_xml(content)
 }
 
 /// Focused pure parser for the client `org.bluez.LEAdvertisement1` interface
 /// definition in D-Bus XML.
+#[allow(dead_code)] // Pure XML parsing seam used by tests; inconclusive for support decisions.
 pub fn parse_le_advertisement_interface_xml(xml: &str) -> Vec<String> {
     parse_interface_properties(xml, "org.bluez.LEAdvertisement1")
 }
 
 /// Extract property names declared for one interface in D-Bus introspection XML.
+#[allow(dead_code)] // Pure XML parsing seam used by tests; inconclusive for support decisions.
 pub fn parse_interface_properties(xml: &str, interface: &str) -> Vec<String> {
     let marker = format!("name=\"{interface}\"");
     let Some(start) = xml.find(&marker) else {
@@ -1488,6 +1656,7 @@ pub fn parse_interface_properties(xml: &str, interface: &str) -> Vec<String> {
     properties
 }
 
+#[allow(dead_code)] // Helper for the pure XML parsing seam used by tests.
 fn xml_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
     let needle = format!("{attribute}=\"");
     let start = tag.find(&needle)? + needle.len();
@@ -1496,28 +1665,64 @@ fn xml_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-async fn probe_bluez_version() -> Option<String> {
-    for program in [
-        "/usr/sbin/bluetoothd",
-        "/usr/libexec/bluetooth/bluetoothd",
-        "/usr/lib/bluetooth/bluetoothd",
-        "/usr/bin/bluetoothd",
-    ] {
-        let output = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::process::Command::new(program)
-                .arg("--version")
-                .output(),
-        )
-        .await;
-        if let Ok(Ok(output)) = output
-            && output.status.success()
-        {
-            let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if !version.is_empty() {
-                return Some(version);
-            }
-        }
+async fn probe_runtime_bluez_evidence(connection: &zbus::Connection) -> RuntimeBlueZEvidence {
+    let installed_xml_files_present = installed_xml_files_present().await;
+    let bluetoothd_pid = probe_bluetoothd_pid(connection).await;
+    let (version_output, cmdline) = match bluetoothd_pid {
+        Some(pid) => (
+            probe_bluetoothd_version_output(pid).await,
+            tokio::fs::read(format!("/proc/{pid}/cmdline")).await.ok(),
+        ),
+        None => (None, None),
+    };
+    runtime_bluez_evidence(
+        bluetoothd_pid,
+        version_output.as_deref(),
+        cmdline.as_deref(),
+        installed_xml_files_present,
+    )
+}
+
+async fn probe_bluetoothd_pid(connection: &zbus::Connection) -> Option<u32> {
+    let proxy = zbus::Proxy::new(
+        connection,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .await
+    .ok()?;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        proxy.call_method("GetConnectionUnixProcessID", &("org.bluez",)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<u32>().ok()
+}
+
+async fn probe_bluetoothd_version_output(pid: u32) -> Option<String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new(format!("/proc/{pid}/exe"))
+            .arg("--version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !stdout.trim().is_empty() {
+        return Some(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !stderr.trim().is_empty() {
+        return Some(stderr);
     }
     None
 }

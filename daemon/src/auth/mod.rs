@@ -1247,33 +1247,134 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
 
-    static BROWSER_TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Linux `O_NOFOLLOW`; prevents opening a symlink swapped into the test
+    /// directory as the browser script.
+    const O_NOFOLLOW: i32 = 0o400000;
 
-    struct PathGuard(Option<std::ffi::OsString>);
+    /// Serializes script creation and browser spawning so one test's fork cannot
+    /// inherit another test's write-open script descriptor and cause ETXTBSY.
+    static BROWSER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    impl Drop for PathGuard {
-        fn drop(&mut self) {
-            // SAFETY: callers hold BROWSER_TEST_LOCK while PATH is overridden.
-            unsafe {
-                match self.0.take() {
-                    Some(path) => std::env::set_var("PATH", path),
-                    None => std::env::remove_var("PATH"),
+    fn current_uid() -> io::Result<u32> {
+        Ok(fs::metadata("/proc/self")?.uid())
+    }
+
+    fn validate_component(name: &str) -> io::Result<()> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid test path component",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Private random test directory owned by the current user, cleaned up on drop.
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(tag: &str) -> io::Result<Self> {
+            validate_component(tag)?;
+            let base = std::env::temp_dir();
+            let own_uid = current_uid()?;
+            for _ in 0..16 {
+                let token = hex::encode(crypto::random_bytes(16));
+                let path = base.join(format!("seuil-browser-{tag}-{token}"));
+                match DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => {
+                        let meta = fs::symlink_metadata(&path)?;
+                        if !meta.file_type().is_dir()
+                            || meta.uid() != own_uid
+                            || meta.mode() & 0o077 != 0
+                        {
+                            let _ = fs::remove_dir_all(&path);
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "test directory is not a private owned directory",
+                            ));
+                        }
+                        return Ok(Self { path });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
                 }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a unique test directory",
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn verify_self(&self) -> io::Result<()> {
+            let meta = fs::symlink_metadata(&self.path)?;
+            if !meta.file_type().is_dir()
+                || meta.uid() != current_uid()?
+                || meta.mode() & 0o077 != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "test directory changed type, owner, or permissions",
+                ));
+            }
+            Ok(())
+        }
+
+        fn write_script(&self, body: &str) -> io::Result<PathBuf> {
+            self.verify_self()?;
+            let path = self.path.join("xdg-open");
+            let mut options = OpenOptions::new();
+            options
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .custom_flags(O_NOFOLLOW);
+            let mut file = options.open(&path)?;
+            file.write_all(body.as_bytes())?;
+            drop(file);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            Ok(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            if let Ok(meta) = fs::symlink_metadata(&self.path)
+                && meta.file_type().is_dir()
+                && current_uid().is_ok_and(|uid| uid == meta.uid())
+            {
+                let _ = fs::remove_dir_all(&self.path);
             }
         }
     }
 
-    fn wait_for_marker(path: &std::path::Path, expected: &str) {
+    fn wait_for_marker(path: &Path, expected: &str) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut last_observed = None;
         loop {
-            if let Ok(opened) = std::fs::read_to_string(path) {
-                assert_eq!(opened, expected);
-                return;
+            match std::fs::read_to_string(path) {
+                Ok(opened) if opened == expected => return,
+                Ok(opened) => last_observed = Some(opened),
+                Err(_) => {}
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the browser program must receive the sign-in URL"
+                "the browser program must receive the sign-in URL {expected:?}; last observed: {last_observed:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1417,18 +1518,12 @@ mod tests {
 
     #[test]
     fn browser_launch_is_detached_and_does_not_wait_for_exit() {
-        use std::os::unix::fs::PermissionsExt;
         let _guard = BROWSER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let dir =
-            std::env::temp_dir().join(format!("seuil-browser-detached-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("xdg-open");
-        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = TestDir::new("detached").unwrap();
+        let script = dir.write_script("#!/bin/sh\nexec sleep 30\n").unwrap();
+        dir.verify_self().unwrap();
 
         let started = std::time::Instant::now();
         let mut child =
@@ -1445,27 +1540,19 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn browser_open_with_launches_detached_and_continues() {
-        use std::os::unix::fs::PermissionsExt;
         let _guard = BROWSER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let dir = std::env::temp_dir().join(format!("seuil-browser-open-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("xdg-open");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf '%s' \"$1\" > \"${0%/*}/opened-url\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = TestDir::new("open").unwrap();
+        let script = dir
+            .write_script("#!/bin/sh\nprintf '%s' \"$1\" > \"${0%/*}/opened-url\"\n")
+            .unwrap();
         let url = "https://example.test/sign-in?state=abc";
+        dir.verify_self().unwrap();
 
         let started = std::time::Instant::now();
         open_browser_with(script.to_str().unwrap(), url);
@@ -1474,47 +1561,45 @@ mod tests {
             "launch must not wait for the browser process"
         );
 
-        wait_for_marker(&dir.join("opened-url"), url);
-        let _ = std::fs::remove_dir_all(&dir);
+        wait_for_marker(&dir.path().join("opened-url"), url);
     }
 
     #[test]
     fn open_browser_launches_xdg_open_from_path() {
-        use std::os::unix::fs::PermissionsExt;
+        let url = "https://example.test/sign-in?state=path";
+        if let Some(marker) = std::env::var_os("SEUIL_BROWSER_PATH_MARKER") {
+            open_browser(url);
+            wait_for_marker(std::path::Path::new(&marker), url);
+            return;
+        }
         let _guard = BROWSER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let dir = std::env::temp_dir().join(format!("seuil-browser-path-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("xdg-open");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf '%s' \"$1\" > \"${0%/*}/opened-url\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = TestDir::new("path").unwrap();
+        dir.write_script("#!/bin/sh\nprintf '%s' \"$1\" > \"${0%/*}/opened-url\"\n")
+            .unwrap();
 
-        let original_path = std::env::var_os("PATH");
-        let mut path = std::ffi::OsString::from(dir.as_os_str());
-        if let Some(existing) = &original_path
+        let mut path = std::ffi::OsString::from(dir.path().as_os_str());
+        if let Some(existing) = std::env::var_os("PATH")
             && !existing.is_empty()
         {
             path.push(":");
             path.push(existing);
         }
-        let _path_guard = PathGuard(original_path);
-        // SAFETY: BROWSER_TEST_LOCK serializes PATH overrides in these tests.
-        unsafe {
-            std::env::set_var("PATH", &path);
-        }
+        let marker = dir.path().join("opened-url");
+        dir.verify_self().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("open_browser_launches_xdg_open_from_path")
+            .env("PATH", &path)
+            .env("SEUIL_BROWSER_PATH_MARKER", &marker)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("the test binary must spawn a child process");
+        assert!(status.success(), "the child browser launch test must pass");
 
-        let url = "https://example.test/sign-in?state=path";
-        open_browser(url);
-
-        wait_for_marker(&dir.join("opened-url"), url);
-        let _ = std::fs::remove_dir_all(&dir);
+        wait_for_marker(&marker, url);
     }
 
     #[test]
@@ -1522,8 +1607,9 @@ mod tests {
         let _guard = BROWSER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let missing =
-            std::env::temp_dir().join(format!("seuil-missing-xdg-open-{}", std::process::id()));
+        let dir = TestDir::new("missing").unwrap();
+        dir.verify_self().unwrap();
+        let missing = dir.path().join("xdg-open");
         let url = "https://example.test/sign-in";
         let error = spawn_browser(missing.to_str().unwrap(), url)
             .expect_err("a missing xdg-open must fail to spawn");

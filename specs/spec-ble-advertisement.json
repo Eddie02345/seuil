@@ -4,7 +4,7 @@
   "parent_feature": "specs/spec-transport-lifecycle-hardening.md",
   "sub_features": [],
   "feature_type": "Architecture",
-  "status": "Draft",
+  "status": "Review",
   "requirement_refs": [
     "BR-009",
     "UR-013",
@@ -16,19 +16,27 @@
     "NFR-011"
   ],
   "related_decision_records": [
-    "docs/decisions/007-ble-advertisement-budget.md"
+    "docs/decisions/007-ble-advertisement-budget.md",
+    "docs/decisions/008-ble-advertisement-capability-fallback.md"
   ],
   "assumptions": [
-    "BlueZ 5.83 availability and behavior of experimental org.bluez.LEAdvertisement1 properties ScanResponseManufacturerData and SecondaryChannel are an unverified assumption [NEEDS VALIDATION] from external BlueZ LEAdvertisement D-Bus interface documentation; daemon/src/ble/mod.rs:1596-1597 records no scan-response field on the current BlueZ D-Bus advertisement path. The carrier is selected only when an explicit support-confirmation predicate confirms property support; RegisterAdvertisement acceptance alone is not confirmation because BlueZ can silently ignore an unknown property; unconfirmed support defaults to the SCN-033 22-byte base-payload fallback."
+    "BlueZ 5.83 behavior of experimental org.bluez.LEAdvertisement1 properties ScanResponseManufacturerData and SecondaryChannel is an unverified assumption [NEEDS VALIDATION] from external BlueZ LEAdvertisement D-Bus interface documentation; daemon/src/ble/mod.rs:1515-1521 records no scan-response field on the current BlueZ D-Bus advertisement path. BlueZ exposes no server-side D-Bus property that confirms client-side ScanResponseManufacturerData or SecondaryChannel support. Support is confirmed only when the running bluetoothd version is at or above 5.83 (from the org.bluez bus-name PID), BlueZ experimental mode is enabled (determined from bluetoothd -E or --experimental process arguments), and BlueZ-reported adapter capabilities show the carrier: SupportedCapabilities.MaxScnRspLen >= 30 for scan response and non-empty SupportedSecondaryChannels for extended advertising. Missing installed /usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml and /usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml files are inconclusive, not proof the properties are absent. After a successful capability query, an absent carrier-specific optional confirmation input (such as SupportedSecondaryChannels for extended advertising) leaves only that carrier unconfirmed, while a missing or invalid required SupportedCapabilities field (MaxAdvLen or MaxScnRspLen) fails the query for both carriers. BlueZ experimental mode must be enabled for experimental carriers; when it is off, experimental properties are unavailable and the base fallback remains valid. The carrier is selected only when an explicit support-confirmation predicate confirms the carrier; RegisterAdvertisement acceptance alone is not confirmation; the SCN-033 22-byte base-payload fallback applies only when no confirmed carrier can carry the full 26-byte payload."
   ],
   "requirements": [
     {
       "id": "REQ-spec-ble-advertisement-001",
       "name": "Capability query and legacy size enforcement",
       "traces_to": ["FR-042", "UR-013", "BR-009"],
-      "statement": "The advertiser SHALL query the adapter's advertising capabilities from the BlueZ org.bluez.LEAdvertisingManager1 interface on the adapter object (/org/bluez/hciN), reading SupportedCapabilities (MaxAdvLen, MaxScnRspLen), SupportedSecondaryChannels, and the recorded support-confirmation predicate results for the experimental ScanResponseManufacturerData and SecondaryChannel properties, before registration and enforce the legacy byte budgets before every submission: at most 31 bytes total legacy advertising data including Flags AD and manufacturer AD overhead, at most 24 bytes for a single legacy manufacturer payload when Flags AD is present, and scan response data that omits Flags AD with its full manufacturer AD entry at most 31 bytes (26 payload bytes plus the 4-byte manufacturer AD header equals 30 bytes).",
+      "statement": "The advertiser SHALL query the adapter's advertising capabilities from the BlueZ org.bluez.LEAdvertisingManager1 interface on the adapter object (/org/bluez/hciN), requiring SupportedCapabilities (MaxAdvLen, MaxScnRspLen) and reading optional SupportedSecondaryChannels before registration. It SHALL fail the capability query when SupportedCapabilities is absent, unreadable, or lacks MaxAdvLen or MaxScnRspLen because the field is missing, the entry is empty, or the value has the wrong type, leaving both carriers unavailable, and it SHALL treat a missing or UnknownProperty SupportedSecondaryChannels as an empty list, log the missing optional property without payload, account, or credential data, keep the capability query successful, and evaluate scan response support independently. It SHALL confirm experimental ScanResponseManufacturerData and SecondaryChannel support only when the running bluetoothd version is at or above 5.83 (from the PID of the org.bluez bus name), BlueZ experimental mode is enabled (determined from that bluetoothd process's -E or --experimental arguments), and BlueZ-reported adapter capabilities show the carrier (SupportedCapabilities.MaxScnRspLen >= 30 for scan response; non-empty SupportedSecondaryChannels for extended advertising), because BlueZ exposes no server-side D-Bus property that confirms client-side property support. It SHALL treat missing installed /usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml and /usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml files as inconclusive evidence, treat experimental properties as unavailable when BlueZ experimental mode is off, and after a successful capability query leave only the carrier whose own carrier-specific optional confirmation input is absent unconfirmed while a missing or invalid required SupportedCapabilities field (MaxAdvLen or MaxScnRspLen) fails the capability query for both carriers. It SHALL select the 22-byte base fallback only when no confirmed carrier can carry the full 26-byte payload. It SHALL enforce the legacy byte budgets before every submission: at most 31 bytes total legacy advertising data including Flags AD and manufacturer AD overhead, at most 24 bytes for a single legacy manufacturer payload when Flags AD is present, and scan response data that omits Flags AD with its full manufacturer AD entry at most 31 bytes (26 payload bytes plus the 4-byte manufacturer AD header equals 30 bytes).",
       "scenarios": [
         "SCN-001: Capability query precedes registration",
+        "SCN-036: Missing or UnknownProperty SupportedSecondaryChannels is an empty list",
+        "SCN-037: Missing optional property does not disable scan response",
+        "SCN-038: Required SupportedCapabilities failure fails query",
+        "SCN-039: Experimental carriers confirmed from BlueZ version, experimental mode, and adapter capabilities",
+        "SCN-040: Missing BlueZ XML files are inconclusive evidence",
+        "SCN-041: Experimental mode off makes experimental properties unavailable",
+        "SCN-052: Absent confirmation input leaves only the affected carrier unconfirmed",
         "SCN-002: 22-byte base payload fits legacy advertising",
         "SCN-003: Full 26-byte payload is never submitted as legacy",
         "SCN-004: Exact legacy boundary accepted",
@@ -42,7 +50,7 @@
       "id": "REQ-spec-ble-advertisement-002",
       "name": "Advertisement carrier selection and fallback",
       "traces_to": ["FR-043", "UR-013", "BR-009"],
-      "statement": "The carrier selector SHALL choose the advertisement strategy in this order: extended advertising carrying the full 26-byte MCF payload when the adapter supports it, registered through org.bluez.LEAdvertisement1 with the experimental SecondaryChannel property only when the support-confirmation predicate confirms support; otherwise a valid legacy base advertisement within legacy limits with the full 26-byte payload placed in a BlueZ scan response via the experimental ScanResponseManufacturerData property only when scan response is supported and the support-confirmation predicate confirms support; otherwise the 22-byte base payload registered within legacy limits with a warning naming the fallback when scan response is unsupported, support is unconfirmed, or registration is rejected.",
+      "statement": "The carrier selector SHALL choose the advertisement strategy in this order: extended advertising carrying the full 26-byte MCF payload when the extended packet (3-byte Flags AD plus 4-byte manufacturer AD header plus 26-byte payload, 33 bytes total) fits within MaxAdvLen and the extended carrier is confirmed (the running bluetoothd version is at or above 5.83, BlueZ experimental mode is enabled, and BlueZ-reported adapter capabilities show non-empty SupportedSecondaryChannels), registered through org.bluez.LEAdvertisement1 with the experimental SecondaryChannel property; otherwise a valid legacy base advertisement within legacy limits with the full 26-byte payload placed in a BlueZ scan response via the experimental ScanResponseManufacturerData property when the scan-response carrier is confirmed (the running bluetoothd version is at or above 5.83, BlueZ experimental mode is enabled, and BlueZ-reported adapter capabilities show SupportedCapabilities.MaxScnRspLen >= 30); otherwise the 22-byte base payload registered within legacy limits with a warning when scan response is unsupported, support is unconfirmed, the capability query fails, or registration is rejected after carrier-order advancement (a rejected extended advertising attempt advances to scan response when available, and a rejected scan response attempt advances to the base-payload fallback). After a successful capability query, an absent carrier-specific optional confirmation input (such as SupportedSecondaryChannels for extended advertising) SHALL leave only that carrier unconfirmed, experimental mode off SHALL leave both experimental carriers unconfirmed, and the 22-byte base-payload fallback SHALL apply only when no confirmed carrier can carry the full payload (for example, when extended advertising is confirmed but MaxAdvLen is below 33 bytes and scan response is unsupported or unconfirmed). BlueZ exposes no server-side D-Bus property that confirms client-side ScanResponseManufacturerData or SecondaryChannel support. Setup and doctor guidance is deferred to a later documentation step and SHALL mention enabling BlueZ experimental mode for extended and scan-response carriers while keeping the base fallback valid.",
       "scenarios": [
         "SCN-009: Extended advertising used when available",
         "SCN-010: Extended advertising preferred when both carriers are available",
@@ -50,14 +58,22 @@
         "SCN-012: Scan response unsupported falls back to base payload",
         "SCN-013: Scan response rejected falls back to base payload",
         "SCN-014: Base-payload fallback stays within legacy limits",
-        "SCN-033: Experimental scan response support unconfirmed or rejected falls back to base payload"
+        "SCN-033: Experimental scan response support unconfirmed or rejected falls back to base payload",
+        "SCN-042: Extended advertising exact MaxAdvLen boundary accepted",
+        "SCN-043: Extended advertising below MaxAdvLen boundary advances to next carrier",
+        "SCN-044: Experimental mode off selects base-payload fallback",
+        "SCN-045: Support unconfirmed falls back to base payload",
+        "SCN-046: Capability query fails falls back to base payload",
+        "SCN-047: Extended advertising rejected advances to scan response",
+        "SCN-048: Extended advertising rejected with scan response unavailable falls back to base payload",
+        "SCN-049: Scan response rejected falls back to base payload after carrier advancement"
       ]
     },
     {
       "id": "REQ-spec-ble-advertisement-003",
       "name": "Retry scope for registration failures",
       "traces_to": ["FR-044", "UR-013", "BR-009"],
-      "statement": "The advertiser SHALL retry registration with backoff only for transient registration collisions (org.bluez.Error.AlreadyExists or org.bluez.Error.InProgress), advance to the next untried carrier in FR-043 order without a backoff retry loop for payload-size or capability rejections, with unknown errors (including org.bluez.Error.Failed) classified as unknown, and report adapter-not-ready (org.bluez.Error.NotReady) failure without advancing carriers, ending at the 22-byte base-payload fallback.",
+      "statement": "The advertiser SHALL retry registration with backoff only for transient registration collisions (org.bluez.Error.AlreadyExists or org.bluez.Error.InProgress), SHALL advance to the next untried carrier in FR-043 order without a backoff retry loop for payload-size or capability rejections, with that carrier-order advancement ending at the 22-byte base-payload fallback, SHALL record unknown errors (including org.bluez.Error.Failed) as unknown and advance them at most once without a backoff retry loop, and SHALL report adapter-not-ready (org.bluez.Error.NotReady) failure without advancing carriers or entering a backoff retry loop.",
       "scenarios": [
         "SCN-015: Transient collision retries with backoff",
         "SCN-016: Payload-size rejection does not loop",
@@ -83,30 +99,32 @@
       "id": "REQ-spec-ble-advertisement-005",
       "name": "Documentation of strategy, budgets, and fallback warning",
       "traces_to": ["FR-046", "UR-013", "BR-009"],
-      "statement": "The documentation SHALL record the capability-aware advertising strategy, the 31-byte legacy advertising limit, the 24-byte legacy manufacturer payload limit with Flags AD present, the scan response budget (Flags AD omitted; 26-byte payload plus 4-byte manufacturer AD header equals 30 bytes, within 31 bytes), outgoing advertisement composition, and the base-payload fallback warning, with the protocol notes updated in this step and the README explanation landing in a later documentation step.",
+      "statement": "The documentation SHALL record the capability-aware advertising strategy, experimental carrier confirmation (running bluetoothd version at or above 5.83, BlueZ experimental mode enabled, and BlueZ-reported adapter capabilities showing SupportedCapabilities.MaxScnRspLen >= 30 for scan response or non-empty SupportedSecondaryChannels for extended advertising, with no server-side D-Bus property confirming client-side support), the BlueZ experimental mode requirement, capability query handling of required SupportedCapabilities and optional SupportedSecondaryChannels (missing or UnknownProperty becomes an empty list while the query stays successful), carrier-scoped missing-input handling for carrier-specific optional confirmation input after a successful query and required-field query failure for both carriers, treating missing installed /usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml and /usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml files as inconclusive evidence, the 31-byte legacy advertising limit, the 24-byte legacy manufacturer payload limit with Flags AD present, the extended advertising budget (includes Flags AD; 3-byte Flags AD plus 4-byte manufacturer AD header plus 26-byte payload equals 33 bytes, fitting within MaxAdvLen), the scan response budget (Flags AD omitted; 26-byte payload plus 4-byte manufacturer AD header equals 30 bytes, within 31 bytes), outgoing advertisement composition, the fallback triggers (scan response unsupported, support unconfirmed, capability query fails, or registration rejected after carrier-order advancement reaches the base-payload fallback), the base-payload fallback applying only when no confirmed carrier can carry the full payload, and the base-payload fallback warning, with the protocol notes updated in this step and the README, setup, and doctor guidance landing in a later documentation step.",
       "scenarios": [
         "SCN-023: Protocol documentation records strategy, composition, and limits",
-        "SCN-024: README explains fallback warning"
+        "SCN-024: README explains fallback warning",
+        "SCN-050: Planned setup and doctor guidance mentions experimental mode"
       ]
     },
     {
       "id": "REQ-spec-ble-advertisement-006",
       "name": "Adapter capability profile compatibility",
       "traces_to": ["NFR-011", "UR-013", "BR-009"],
-      "statement": "The capability-aware advertiser SHALL operate across BlueZ 5.83 or newer adapter capability profiles, including adapters with neither extended advertising nor scan response support, keeping a valid base advertisement within legacy limits in every profile.",
+      "statement": "The capability-aware advertiser SHALL operate across BlueZ 5.83 or newer adapter capability profiles, including BlueZ 5.88 QCA9377 profiles with a missing or UnknownProperty SupportedSecondaryChannels, experimental mode off, and adapters with neither extended advertising nor scan response support, keeping a valid base advertisement within legacy limits in every profile.",
       "scenarios": [
         "SCN-025: Extended-capable profile uses preferred carrier",
         "SCN-026: Scan-response-only profile keeps a valid base advertisement",
         "SCN-027: Profile with neither capability registers valid base advertisement with warning",
         "SCN-028: Capability query failure uses conservative profile",
-        "SCN-029: BlueZ 5.83 minimum runtime compatibility"
+        "SCN-029: BlueZ 5.83 minimum runtime compatibility",
+        "SCN-051: BlueZ 5.88 missing optional property profile keeps valid base advertisement"
       ]
     },
     {
       "id": "REQ-spec-ble-advertisement-007",
       "name": "Fallback warning and error observability",
       "traces_to": ["UR-013", "FR-042", "FR-043", "FR-044", "BR-009"],
-      "statement": "The advertiser SHALL emit an observable warning naming the base-payload fallback and its reason when scan response is unsupported or rejected or the capability query fails, with warning and registration-error records that name carrier and rejection class and exclude account credentials, tokens, certificates, and raw payload bytes.",
+      "statement": "The advertiser SHALL emit an observable warning naming the base-payload fallback and its reason when scan response is unsupported, support is unconfirmed, the capability query fails, or registration is rejected after carrier-order advancement reaches the base-payload fallback, with warning and registration-error records that name carrier and rejection class, with missing optional property logging that excludes payload, account, and credential data, and with records that exclude account credentials, tokens, certificates, and raw payload bytes.",
       "scenarios": [
         "SCN-030: Fallback warning names reason and carrier",
         "SCN-031: Warnings and errors exclude credentials and payload bytes",
@@ -117,8 +135,8 @@
   "non_functional_requirements": [
     {
       "id": "NFR-011",
-      "statement": "The capability-aware advertiser SHALL operate across BlueZ 5.83 or newer adapter capability profiles, including adapters with neither extended advertising nor scan response support, keeping a valid base advertisement within legacy limits in every profile.",
-      "target": "Adapter capability profile test matrix",
+      "statement": "The capability-aware advertiser SHALL operate across BlueZ 5.83 or newer adapter capability profiles, including BlueZ 5.88 QCA9377 profiles with a missing or UnknownProperty SupportedSecondaryChannels, experimental mode off, and adapters with neither extended advertising nor scan response support, keeping a valid base advertisement within legacy limits in every profile.",
+      "target": "Adapter capability profile test matrix including BlueZ 5.88 and experimental mode off",
       "verified_by": "Implementation test TC-008 and black-box acceptance BT-009"
     }
   ],
@@ -138,37 +156,85 @@
   ],
   "test_criteria": {
     "implementation": [
-      { "id": "TC-001", "scenarios": ["SCN-001"], "test": "Capability query ordering and interface path: reads org.bluez.LEAdvertisingManager1 on /org/bluez/hciN for SupportedCapabilities MaxAdvLen MaxScnRspLen and SupportedSecondaryChannels before first registration" },
+      { "id": "TC-001", "scenarios": ["SCN-001", "SCN-036", "SCN-037", "SCN-038", "SCN-052"], "test": "Capability query ordering and interface path: reads org.bluez.LEAdvertisingManager1 on /org/bluez/hciN, requires SupportedCapabilities (MaxAdvLen, MaxScnRspLen) with missing/empty/wrong-type field rejection for both carriers, treats missing or UnknownProperty SupportedSecondaryChannels as an empty list with a redacted log while keeping the query successful, evaluates scan response independently, and leaves only the carrier whose own optional confirmation input is absent unconfirmed" },
       { "id": "TC-002", "scenarios": ["SCN-002", "SCN-003", "SCN-004", "SCN-005"], "test": "Legacy budget unit tests including 31-byte total and 24-byte manufacturer payload boundaries" },
       { "id": "TC-003", "scenarios": ["SCN-006", "SCN-007", "SCN-008"], "test": "Scan response budget unit tests including Flags AD omission and 30-byte and 31-byte boundaries" },
-      { "id": "TC-004", "scenarios": ["SCN-009", "SCN-010", "SCN-011", "SCN-012", "SCN-013", "SCN-014", "SCN-033"], "test": "Carrier selection integration tests across capability profiles and BlueZ outcomes including SecondaryChannel and custom LEAdvertisement1 ScanResponseManufacturerData path only when support-confirmation predicate is true, and unconfirmed or rejected fallback" },
-      { "id": "TC-005", "scenarios": ["SCN-015", "SCN-016", "SCN-017", "SCN-018", "SCN-019", "SCN-034", "SCN-035"], "test": "Retry scope and BlueZ/D-Bus error classification by error name and property/registration context only, without message-text matching: AlreadyExists/InProgress use backoff; InvalidArguments on legacy candidate is payload-size; InvalidArguments with experimental properties is capability; Failed and unrecognized errors are unknown and stop after one advance; NotReady reports failure without advancing carriers or backoff loop" },
+      { "id": "TC-004", "scenarios": ["SCN-009", "SCN-010", "SCN-011", "SCN-012", "SCN-013", "SCN-014", "SCN-033", "SCN-042", "SCN-043", "SCN-044", "SCN-045", "SCN-046", "SCN-047", "SCN-048", "SCN-049", "SCN-052"], "test": "Carrier selection integration tests across capability profiles and BlueZ outcomes including SecondaryChannel and custom LEAdvertisement1 ScanResponseManufacturerData path only when confirmed by bluetoothd version at or above 5.83, experimental mode, and adapter capabilities (non-empty SupportedSecondaryChannels for extended; MaxScnRspLen >= 30 for scan response), 33-byte extended packet fit within MaxAdvLen including exact boundary, experimental mode off, unconfirmed carrier, rejected extended advancing to scan response, rejected scan response fallback, and base fallback only when no confirmed carrier can carry the full payload" },
+      { "id": "TC-005", "scenarios": ["SCN-015", "SCN-016", "SCN-017", "SCN-018", "SCN-019", "SCN-034", "SCN-035"], "test": "Retry scope and BlueZ/D-Bus error classification by error name and property/registration context only, without message-text matching: AlreadyExists/InProgress use backoff; InvalidArguments on legacy candidate is payload-size; InvalidArguments or InvalidArgs with experimental properties is capability; Failed and unrecognized errors are unknown and stop after one advance; NotReady reports failure without advancing carriers or backoff loop" },
       { "id": "TC-006", "scenarios": ["SCN-020", "SCN-021", "SCN-022"], "test": "Existing type-1 and type-3 parser regression tests and carrier-independent parse results" },
-      { "id": "TC-007", "scenarios": ["SCN-023", "SCN-024"], "test": "Protocol documentation review and README check when the later README step lands" },
-      { "id": "TC-008", "scenarios": ["SCN-025", "SCN-026", "SCN-027", "SCN-028", "SCN-029"], "test": "Adapter capability profile matrix tests on BlueZ 5.83 or newer profiles" },
-      { "id": "TC-009", "scenarios": ["SCN-030", "SCN-031", "SCN-032"], "test": "Warning and error observability tests with credential and payload-byte exclusion" }
+      { "id": "TC-007", "scenarios": ["SCN-023", "SCN-024", "SCN-050"], "test": "Protocol documentation review including experimental carrier confirmation (bluetoothd version at or above 5.83, experimental mode, BlueZ-reported adapter capabilities, with no server-side D-Bus property confirming client-side support), missing or UnknownProperty SupportedSecondaryChannels empty-list handling, carrier-scoped missing-input handling, base fallback only when no confirmed carrier can carry the full payload, plus README and setup/doctor check when the later documentation step lands" },
+      { "id": "TC-008", "scenarios": ["SCN-025", "SCN-026", "SCN-027", "SCN-028", "SCN-029", "SCN-051"], "test": "Adapter capability profile matrix tests on BlueZ 5.83 or newer profiles including BlueZ 5.88 QCA9377 missing optional property, experimental mode off, neither capability, and capability query failure" },
+      { "id": "TC-009", "scenarios": ["SCN-030", "SCN-031", "SCN-032"], "test": "Warning and error observability tests with credential and payload-byte exclusion including the missing optional-property log" },
+      { "id": "TC-010", "scenarios": ["SCN-039", "SCN-040", "SCN-041", "SCN-052"], "test": "Experimental carrier confirmation tests: running bluetoothd version at or above 5.83, experimental mode, and BlueZ-reported adapter capabilities confirm carriers, missing /usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml and /usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml files are inconclusive, experimental mode off marks experimental properties unavailable, and absent carrier-specific optional confirmation input leaves only that carrier unconfirmed after a successful query" }
     ],
     "black_box_acceptance": [
-      { "id": "BT-001", "scenarios": ["SCN-001", "SCN-002", "SCN-004"], "observable": "Capability query precedes first registration; 22-byte base payload yields 29-byte legacy data; exact 31-byte total and 24-byte manufacturer payload boundary accepted", "traces_to": ["FR-042", "SC-108"] },
+      { "id": "BT-001", "scenarios": ["SCN-001", "SCN-002", "SCN-004", "SCN-036", "SCN-038", "SCN-052"], "observable": "Capability query precedes first registration; missing or invalid required SupportedCapabilities fails the query for both carriers; missing or UnknownProperty SupportedSecondaryChannels is an empty list with a redacted log and the query succeeds, leaving only the affected carrier unconfirmed; 22-byte base payload yields 29-byte legacy data; exact 31-byte total and 24-byte manufacturer payload boundary accepted", "traces_to": ["FR-042", "SC-108"] },
       { "id": "BT-002", "scenarios": ["SCN-003", "SCN-005"], "observable": "26-byte payload never submitted as legacy data; 32-byte total and 25-byte payload rejected before BlueZ submission", "traces_to": ["FR-042", "SC-108"] },
       { "id": "BT-003", "scenarios": ["SCN-006", "SCN-007", "SCN-008"], "observable": "Scan response omits Flags AD; 26-byte payload entry is 30 bytes; 31-byte entry accepted and 32-byte entry rejected", "traces_to": ["FR-042", "SC-108"] },
-      { "id": "BT-004", "scenarios": ["SCN-009", "SCN-010"], "observable": "Extended-capable adapter receives full 26-byte MCF payload in extended advertising through org.bluez.LEAdvertisement1 SecondaryChannel with no scan response dependency", "traces_to": ["FR-043", "SC-109"] },
-      { "id": "BT-005", "scenarios": ["SCN-011", "SCN-012", "SCN-013", "SCN-014", "SCN-033"], "observable": "Scan-response-only adapter keeps valid base advertisement and attempts full payload through ScanResponseManufacturerData only when support-confirmed; unsupported scan response, unconfirmed or rejected experimental support, or rejected scan response registers 22-byte base payload with warning (SCN-033 default path)", "traces_to": ["FR-043", "SC-109"] },
+      { "id": "BT-004", "scenarios": ["SCN-009", "SCN-010", "SCN-042", "SCN-043"], "observable": "Extended-capable adapter receives full 26-byte MCF payload in extended advertising through org.bluez.LEAdvertisement1 SecondaryChannel with no scan response dependency; 33-byte packet with Flags AD fits MaxAdvLen at the 33-byte boundary and not at 32 bytes", "traces_to": ["FR-043", "SC-109"] },
+      { "id": "BT-005", "scenarios": ["SCN-011", "SCN-012", "SCN-013", "SCN-014", "SCN-033", "SCN-037", "SCN-044", "SCN-045", "SCN-046", "SCN-047", "SCN-048", "SCN-049"], "observable": "Scan-response-only adapter keeps valid base advertisement and attempts full payload through ScanResponseManufacturerData when confirmed by bluetoothd version at or above 5.83, experimental mode, and MaxScnRspLen >= 30; experimental mode off, unsupported, unconfirmed, capability query failure, or rejected extended/scan-response carrier advances in FR-043 order and registers 22-byte base payload with warning when no confirmed carrier can carry the full payload", "traces_to": ["FR-043", "SC-109"] },
       { "id": "BT-006", "scenarios": ["SCN-015", "SCN-016", "SCN-017", "SCN-018", "SCN-019", "SCN-034", "SCN-035"], "observable": "AlreadyExists or InProgress retries with backoff; payload-size, capability, or unknown rejection (including Failed) advances untried carrier without backoff loop; unknown errors stop after one advance; NotReady reports failure without advancing carriers or backoff; final failure reported", "traces_to": ["FR-044", "SC-110"] },
       { "id": "BT-007", "scenarios": ["SCN-020", "SCN-021", "SCN-022"], "observable": "Type-1 and type-3 parse results match pre-change baseline including payloads delivered via extended or scan response", "traces_to": ["FR-045", "SC-111"] },
-      { "id": "BT-008", "scenarios": ["SCN-023", "SCN-024"], "observable": "Protocol documentation contains outgoing composition, 31-byte total, 24-byte manufacturer payload with Flags present, 30-byte scan response entry, carrier order, and fallback warning; README check deferred to later step", "traces_to": ["FR-046"] },
-      { "id": "BT-009", "scenarios": ["SCN-025", "SCN-026", "SCN-027", "SCN-028", "SCN-029"], "observable": "All BlueZ 5.83 or newer capability profiles including neither capability and capability query failure keep a valid base advertisement within legacy limits", "traces_to": ["NFR-011", "SC-108", "SC-109"] },
-      { "id": "BT-010", "scenarios": ["SCN-030", "SCN-031", "SCN-032"], "observable": "Fallback warnings and registration errors name carrier, budget, and reason without credentials, tokens, certificates, or payload bytes", "traces_to": ["UR-013", "SC-109"] }
+      { "id": "BT-008", "scenarios": ["SCN-023", "SCN-024", "SCN-050"], "observable": "Protocol documentation contains outgoing composition, 31-byte total, 24-byte manufacturer payload with Flags present, 30-byte scan response entry, 33-byte extended packet within MaxAdvLen, experimental carrier confirmation (running bluetoothd version at or above 5.83, experimental mode, BlueZ-reported adapter capabilities, with no server-side D-Bus property confirming client-side support), experimental mode requirement, required/optional capability handling (missing or UnknownProperty becomes an empty list while the query stays successful), carrier-scoped missing-input handling, base fallback only when no confirmed carrier can carry the full payload, carrier order, fallback triggers, and fallback warning; README and setup/doctor checks deferred to later step", "traces_to": ["FR-046"] },
+      { "id": "BT-009", "scenarios": ["SCN-025", "SCN-026", "SCN-027", "SCN-028", "SCN-029", "SCN-051"], "observable": "All BlueZ 5.83 or newer capability profiles including BlueZ 5.88 QCA9377 missing optional property, experimental mode off, neither capability, and capability query failure keep a valid base advertisement within legacy limits", "traces_to": ["NFR-011", "SC-108", "SC-109"] },
+      { "id": "BT-010", "scenarios": ["SCN-030", "SCN-031", "SCN-032"], "observable": "Fallback warnings, optional-property logs, and registration errors name carrier, budget, and reason without credentials, tokens, certificates, or payload bytes", "traces_to": ["UR-013", "SC-109"] },
+      { "id": "BT-011", "scenarios": ["SCN-039", "SCN-040", "SCN-041", "SCN-052"], "observable": "Running bluetoothd version at or above 5.83, BlueZ experimental mode, and BlueZ-reported adapter capabilities confirm experimental carriers, missing /usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml and /usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml files are inconclusive, experimental mode off marks experimental properties unavailable, and absent carrier-specific optional confirmation input leaves only that carrier unconfirmed after a successful query", "traces_to": ["FR-042", "SC-108"] }
     ]
   },
+  "change_log": [
+    {
+      "version": "1.2",
+      "date": "2026-12-22",
+      "summary": "Align the specification with requirements revision 1.2 and the settled decision that BlueZ exposes no server-side D-Bus property confirming client-side ScanResponseManufacturerData or SecondaryChannel support; byte budgets, carrier order, error classification, redacted logging, and type-1/type-3 parsing stay as specified.",
+      "added": [
+        "Experimental carrier confirmation from running bluetoothd version at or above 5.83, BlueZ experimental mode enabled, and BlueZ-reported adapter capabilities (SupportedCapabilities.MaxScnRspLen >= 30 for scan response; non-empty SupportedSecondaryChannels for extended advertising)",
+        "Carrier-scoped missing-input handling after a successful capability query for carrier-specific optional confirmation input, with required SupportedCapabilities field failure still failing the query for both carriers (SCN-052)",
+        "Base fallback only when no confirmed carrier can carry the full 26-byte payload, including the extended-confirmed but MaxAdvLen below 33 case advancing to base fallback when scan response is unsupported or unconfirmed (SCN-043, SCN-052)"
+      ],
+      "modified": [
+        "Capability query requirement confirms carriers from bluetoothd version, experimental mode, and BlueZ-reported adapter capabilities instead of D-Bus introspection or property presence",
+        "Scan response availability now requires MaxScnRspLen at least 30 bytes with the running bluetoothd version at or above 5.83 and experimental mode enabled; extended availability requires non-empty SupportedSecondaryChannels plus the 33-byte packet fit within MaxAdvLen",
+        "Documentation, failure modes, error handling, events, tests, and traceability updated for the revision 1.2 confirmation rule and carrier-scoped missing-input handling"
+      ],
+      "removed": [
+        "D-Bus introspection and property presence as experimental property support evidence"
+      ]
+    },
+    {
+      "version": "1.1",
+      "date": "2026-12-22",
+      "summary": "Amend the specification for the requirements revision 1.1 delta on the Fedora 45, BlueZ 5.88, QCA9377 follow-up field report; byte budgets, carrier order, error classification, redacted logging, and type-1/type-3 parsing stay as specified.",
+      "added": [
+        "Required SupportedCapabilities (MaxAdvLen, MaxScnRspLen) validation failure behavior (SCN-038)",
+        "Optional SupportedSecondaryChannels empty-list handling, redacted log, and independent scan response evaluation (SCN-036 to SCN-038)",
+        "Runtime BlueZ support-confirmation predicate for experimental properties (bluetoothd version plus D-Bus introspection or property presence), missing installed /usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml and /usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml files as inconclusive evidence, and experimental mode gating (SCN-039, SCN-040, SCN-041)",
+        "Extended advertising 33-byte packet budget with Flags AD and exact MaxAdvLen boundary scenarios (SCN-042, SCN-043)",
+        "Unified fallback triggers, experimental mode off fallback, support-unconfirmed fallback, capability query failure fallback, rejected extended advertising advancing to scan response, and rejected scan response fallback scenarios (SCN-044 to SCN-049)",
+        "Planned setup and doctor guidance for enabling BlueZ experimental mode (SCN-050, deferred to a later documentation step)",
+        "BlueZ 5.88 QCA9377 missing optional property profile (SCN-051)",
+        "Runtime BlueZ support-confirmation tests and black-box acceptance criteria (TC-010, BT-011)",
+        "Decision record reference docs/decisions/008-ble-advertisement-capability-fallback.md"
+      ],
+      "modified": [
+        "Capability query requirement now requires SupportedCapabilities and treats missing or UnknownProperty SupportedSecondaryChannels as an empty list while keeping the query successful",
+        "Extended advertising availability now requires the 33-byte packet (Flags AD included) to fit within MaxAdvLen, SupportedSecondaryChannels non-empty, experimental mode enabled, and the runtime BlueZ support-confirmation predicate confirming SecondaryChannel; previous wording used capacity above the 31-byte legacy limit",
+        "Scan response availability now requires MaxScnRspLen at least 30 bytes, experimental mode enabled, and the runtime BlueZ support-confirmation predicate confirming ScanResponseManufacturerData, evaluated independently of SupportedSecondaryChannels",
+        "Documentation, observability, failure modes, error handling, events, tests, and traceability updated for runtime BlueZ support-confirmation information, experimental mode, unified fallback triggers, optional-property handling, and redaction"
+      ],
+      "removed": [
+        "Installed BlueZ XML file inspection as support evidence for experimental properties",
+        "Old per-condition fallback wording that omitted capability query failure and carrier-order advancement"
+      ]
+    }
+  ],
   "traceability": [
-    { "requirement": "FR-042", "section": "REQ-spec-ble-advertisement-001", "verified_by": "Implementation tests TC-001 to TC-003; black-box acceptance BT-001 to BT-003" },
-    { "requirement": "FR-043", "section": "REQ-spec-ble-advertisement-002", "verified_by": "Implementation tests TC-004 and TC-008; black-box acceptance BT-004, BT-005, BT-009" },
-    { "requirement": "FR-044", "section": "REQ-spec-ble-advertisement-003", "verified_by": "Implementation test TC-005; black-box acceptance BT-006" },
+    { "requirement": "FR-042", "section": "REQ-spec-ble-advertisement-001, REQ-spec-ble-advertisement-007", "verified_by": "Implementation tests TC-001 to TC-003, TC-009, TC-010; black-box acceptance BT-001 to BT-003, BT-010, BT-011 (SCN-001 to SCN-008, SCN-030 to SCN-032, SCN-036 to SCN-041, SCN-052)" },
+    { "requirement": "FR-043", "section": "REQ-spec-ble-advertisement-002, REQ-spec-ble-advertisement-007", "verified_by": "Implementation tests TC-004, TC-007, TC-008, TC-009; black-box acceptance BT-004, BT-005, BT-008, BT-009, BT-010 (SCN-009 to SCN-014, SCN-030 to SCN-033, SCN-042 to SCN-049)" },
+    { "requirement": "FR-044", "section": "REQ-spec-ble-advertisement-003, REQ-spec-ble-advertisement-007", "verified_by": "Implementation tests TC-005, TC-009; black-box acceptance BT-006, BT-010 (SCN-015 to SCN-019, SCN-030 to SCN-032, SCN-034, SCN-035)" },
     { "requirement": "FR-045", "section": "REQ-spec-ble-advertisement-004", "verified_by": "Implementation test TC-006; black-box acceptance BT-007" },
     { "requirement": "FR-046", "section": "REQ-spec-ble-advertisement-005", "verified_by": "Implementation test TC-007; black-box acceptance BT-008" },
-    { "requirement": "NFR-011", "section": "REQ-spec-ble-advertisement-006", "verified_by": "Implementation test TC-008; black-box acceptance BT-009" },
+    { "requirement": "NFR-011", "section": "REQ-spec-ble-advertisement-006", "verified_by": "Implementation test TC-008; black-box acceptance BT-009 (SCN-025 to SCN-029, SCN-051)" },
     { "requirement": "BR-009", "section": "REQ-spec-ble-advertisement-001 to REQ-spec-ble-advertisement-007", "verified_by": "SC-108 to SC-111 acceptance review" },
-    { "requirement": "UR-013", "section": "REQ-spec-ble-advertisement-001 to REQ-spec-ble-advertisement-007", "verified_by": "Scenario tests and observability review (BT-001 to BT-010)" }
+    { "requirement": "UR-013", "section": "REQ-spec-ble-advertisement-001 to REQ-spec-ble-advertisement-007", "verified_by": "Scenario tests and observability review (BT-001 to BT-011)" }
   ]
 }

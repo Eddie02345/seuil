@@ -312,6 +312,49 @@ fn probe_credentials() -> CheckLine {
     }
 }
 
+/// Strips C0/C1 control characters (including ESC) from a device-controlled
+/// string before embedding it in a diagnostic line.
+fn sanitize_terminal_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+/// Builds the failure line for a configured phone that is not a Bluetooth address.
+fn psm_invalid_address_line(phone: &str) -> CheckLine {
+    let shown_phone = sanitize_terminal_text(phone);
+    CheckLine::fail(
+        "coc-psm",
+        format!(
+            "configured phone address {shown_phone} is not a Bluetooth address; rerun `seuil setup`"
+        ),
+    )
+}
+
+/// Builds the failure line for an advertisement carrying no type-1 PSM.
+fn psm_missing_advertisement_line(phone: &str) -> CheckLine {
+    let shown_phone = sanitize_terminal_text(phone);
+    CheckLine::fail(
+        "coc-psm",
+        format!(
+            "no type-1 PSM in the latest advertisement from {shown_phone}; keep the phone \
+             unlocked and the Continuity service running"
+        ),
+    )
+}
+
+/// Builds the failure line for an advertisement read that timed out.
+fn psm_timeout_line(phone: &str) -> CheckLine {
+    let shown_phone = sanitize_terminal_text(phone);
+    CheckLine::fail(
+        "coc-psm",
+        format!(
+            "timed out after {PROBE_TIMEOUT:?} reading the advertisement from {shown_phone}; \
+             keep the phone unlocked and near this machine"
+        ),
+    )
+}
+
 /// Reports the PSM observed in the phone's advertisement and probes the CoC.
 async fn probe_psm(cli: &Cli, adapter: Option<&Adapter>) -> CheckLine {
     let Some(adapter) = adapter else {
@@ -330,14 +373,7 @@ async fn probe_psm(cli: &Cli, adapter: Option<&Adapter>) -> CheckLine {
     };
     let address = match phone.parse::<bluer::Address>() {
         Ok(address) => address,
-        Err(_) => {
-            return CheckLine::fail(
-                "coc-psm",
-                format!(
-                    "configured phone address {phone} is not a Bluetooth address; rerun `seuil setup`"
-                ),
-            );
-        }
+        Err(_) => return psm_invalid_address_line(&phone),
     };
 
     let keys = ble::scanning_keys(fingerprint(cli).as_deref());
@@ -348,24 +384,8 @@ async fn probe_psm(cli: &Cli, adapter: Option<&Adapter>) -> CheckLine {
     .await;
     let psm = match observed {
         Ok(Some(psm)) => psm,
-        Ok(None) => {
-            return CheckLine::fail(
-                "coc-psm",
-                format!(
-                    "no type-1 PSM in the latest advertisement from {phone}; keep the phone \
-                     unlocked and the Continuity service running"
-                ),
-            );
-        }
-        Err(_) => {
-            return CheckLine::fail(
-                "coc-psm",
-                format!(
-                    "timed out after {PROBE_TIMEOUT:?} reading the advertisement from {phone}; \
-                     keep the phone unlocked and near this machine"
-                ),
-            );
-        }
+        Ok(None) => return psm_missing_advertisement_line(&phone),
+        Err(_) => return psm_timeout_line(&phone),
     };
 
     let device = adapter.device(address).ok();
@@ -475,8 +495,10 @@ where
 }
 
 /// Reports whether bluetoothd runs the experimental interfaces and whether the
-/// optional drop-in is installed. Advisory only: the current code path scans
-/// through `SetDiscoveryFilter`, and `LEAdvertisingManager1` is stable.
+/// optional drop-in is installed. Advisory only: BlueZ experimental mode
+/// (`-E` or `--experimental`) is required for the extended advertising and
+/// scan-response carriers, while the 22-byte base-payload fallback remains
+/// valid without it.
 fn probe_experimental() -> CheckLine {
     let dropin = if Path::new(crate::setup::BLUEZ_DROPIN_PATH).exists() {
         "drop-in present"
@@ -488,26 +510,28 @@ fn probe_experimental() -> CheckLine {
     } else {
         "sdptool missing, phone SDP check skipped"
     };
-    match bluetoothd_experimental() {
-        Some(true) => CheckLine::info(
-            "experimental",
-            format!(
-                "{dropin}; {sdp}; bluetoothd runs with --experimental; not required for the current code path"
-            ),
-        ),
-        Some(false) => CheckLine::info(
-            "experimental",
-            format!(
-                "{dropin}; {sdp}; bluetoothd runs without --experimental; not required for the current code path"
-            ),
-        ),
-        None => CheckLine::info(
-            "experimental",
-            format!(
-                "{dropin}; {sdp}; bluetoothd command line not readable; the flag is not required for the current code path"
-            ),
-        ),
-    }
+    let guidance = "BlueZ experimental mode (`-E` or `--experimental`) is required for the extended \
+                    advertising and scan-response carriers; the 22-byte base-payload \
+                    fallback remains valid without it";
+    experimental_line(dropin, sdp, bluetoothd_experimental(), guidance)
+}
+
+/// Formats the advisory experimental-mode line for the observed bluetoothd state.
+fn experimental_line(
+    dropin: &str,
+    sdp: &str,
+    experimental: Option<bool>,
+    guidance: &str,
+) -> CheckLine {
+    let mode = match experimental {
+        Some(true) => "bluetoothd runs with --experimental",
+        Some(false) => "bluetoothd runs without --experimental",
+        None => "bluetoothd command line not readable",
+    };
+    CheckLine::info(
+        "experimental",
+        format!("{dropin}; {sdp}; {mode}; {guidance}"),
+    )
 }
 
 fn bluetoothd_experimental() -> Option<bool> {
@@ -785,5 +809,118 @@ mod tests {
             resolve_address_type(lookup, Duration::from_millis(20)).await,
             AddressType::LePublic
         ));
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_c0_c1_controls_and_escape() {
+        let cleaned = sanitize_terminal_text("A\x00B\x1b[31mC\x7fD\u{0085}E\tF\nG café 🦀");
+        assert_eq!(cleaned, "AB[31mCDEFG café 🦀");
+        assert!(!cleaned.chars().any(char::is_control));
+        assert!(!cleaned.contains('\u{1b}'));
+        assert!(cleaned.contains("café 🦀"));
+    }
+
+    #[test]
+    fn sanitize_terminal_text_leaves_printable_unicode_unchanged() {
+        assert_eq!(sanitize_terminal_text("phone AA:BB:CC"), "phone AA:BB:CC");
+        assert_eq!(sanitize_terminal_text("日本語 ✨"), "日本語 ✨");
+        assert_eq!(sanitize_terminal_text(""), "");
+    }
+
+    #[test]
+    fn psm_invalid_address_line_sanitizes_phone() {
+        let line = psm_invalid_address_line("not-a-mac\x1b[31m\u{0085}");
+        assert_eq!(line.status, Status::Fail);
+        assert!(line.blocking);
+        assert!(
+            line.detail.contains(
+                "configured phone address not-a-mac[31m is not a Bluetooth address; rerun `seuil setup`"
+            ),
+            "unexpected detail: {}",
+            line.detail
+        );
+        assert!(!line.detail.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn psm_missing_advertisement_line_sanitizes_phone() {
+        let line = psm_missing_advertisement_line("AA:BB\x00:CC:DD:EE:FF");
+        assert_eq!(line.status, Status::Fail);
+        assert!(line.blocking);
+        assert!(
+            line.detail.contains(
+                "no type-1 PSM in the latest advertisement from AA:BB:CC:DD:EE:FF; keep the phone \
+                 unlocked and the Continuity service running"
+            ),
+            "unexpected detail: {}",
+            line.detail
+        );
+        assert!(!line.detail.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn psm_timeout_line_sanitizes_phone() {
+        let line = psm_timeout_line("AA:BB\x1b\u{009b}:CC:DD:EE:FF");
+        assert_eq!(line.status, Status::Fail);
+        assert!(line.blocking);
+        assert!(
+            line.detail.contains(
+                "timed out after 3s reading the advertisement from AA:BB:CC:DD:EE:FF; keep the phone \
+                 unlocked and near this machine"
+            ),
+            "unexpected detail: {}",
+            line.detail
+        );
+        assert!(!line.detail.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn experimental_line_reports_all_three_bluetoothd_states() {
+        let guidance = "BlueZ experimental mode (`-E` or `--experimental`) is required for the \
+                        extended advertising and scan-response carriers; the 22-byte base-payload \
+                        fallback remains valid without it";
+
+        let enabled = experimental_line("drop-in present", "sdptool present", Some(true), guidance);
+        assert_eq!(enabled.status, Status::Info);
+        assert!(!enabled.blocking);
+        assert!(enabled.detail.contains("drop-in present"));
+        assert!(enabled.detail.contains("sdptool present"));
+        assert!(
+            enabled
+                .detail
+                .contains("bluetoothd runs with --experimental")
+        );
+        assert!(enabled.detail.contains(guidance));
+
+        let disabled = experimental_line(
+            "drop-in absent",
+            "sdptool missing, phone SDP check skipped",
+            Some(false),
+            guidance,
+        );
+        assert_eq!(disabled.status, Status::Info);
+        assert!(!disabled.blocking);
+        assert!(disabled.detail.contains("drop-in absent"));
+        assert!(
+            disabled
+                .detail
+                .contains("sdptool missing, phone SDP check skipped")
+        );
+        assert!(
+            disabled
+                .detail
+                .contains("bluetoothd runs without --experimental")
+        );
+        assert!(disabled.detail.contains(guidance));
+
+        let unknown = experimental_line("drop-in present", "sdptool present", None, guidance);
+        assert_eq!(unknown.status, Status::Info);
+        assert!(!unknown.blocking);
+        assert!(
+            unknown
+                .detail
+                .contains("bluetoothd command line not readable")
+        );
+        assert!(unknown.detail.contains(guidance));
     }
 }

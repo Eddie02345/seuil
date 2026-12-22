@@ -1,8 +1,8 @@
 # Verification
 
-**Last updated:** 2026-12-21
-**Scope:** Open issue set #10, #11, #12, #13, and #18 (`specs/spec-open-issues-fixes.md`), plus issue #23 documentation review (`specs/spec-ble-advertisement.md`)
-**Related sources:** `docs/requirements/FR-NFR-seuil-open-issues.md` (`FR-039`, `FR-040`, `NFR-010`), `DECISIONS.md` (2026-12-18 entries); issue #23: `docs/requirements/FR-NFR-seuil-ble-advertisement.md` (`FR-046`)
+**Last updated:** 2026-12-22
+**Scope:** Open issue set #10, #11, #12, #13, and #18 (`specs/spec-open-issues-fixes.md`), plus issue #23 documentation review (`specs/spec-ble-advertisement.md`, revision 1.2)
+**Related sources:** `docs/requirements/FR-NFR-seuil-open-issues.md` (`FR-039`, `FR-040`, `NFR-010`), `DECISIONS.md` (2026-12-18 entries); issue #23: `docs/requirements/FR-NFR-seuil-ble-advertisement.md` (`FR-042` to `FR-046`, `NFR-011`), `docs/decisions/008-ble-advertisement-capability-fallback.md`
 
 ## Current status
 
@@ -89,22 +89,66 @@ the unverified hardware run above.
 
 ## Issue #23 documentation review (FR-046)
 
-**Review date:** 2026-12-21
-**Scope:** Protocol and README documentation of the capability-aware BLE
-advertisement strategy, byte budgets, and base-payload fallback warning.
+**Review date:** 2026-12-22
+**Scope:** Protocol, README, and setup/doctor documentation of the revision 1.2
+capability-aware BLE advertisement strategy, runtime BlueZ carrier
+confirmation, byte budgets, unified fallback triggers, and base-payload
+fallback warning.
 
 | Item | Review result | Evidence |
 |---|---|---|
-| Protocol documentation | **COMPLETE** | `docs/PROTOCOL_SPEC.md` section 2.12 records the outgoing 22-byte base and 26-byte full MCF composition, the 31-byte legacy advertising limit, the 24-byte legacy manufacturer payload limit with Flags AD present, scan response Flags AD omission and 30-byte manufacturer AD entry within 31 bytes, the capability query, the extended, scan response, and base-payload carrier order, the fallback warning, and `[INFERRED]` / `[NEEDS VALIDATION]` confidence notes. |
-| README documentation | **COMPLETE** | `README.md` advertisement notes and troubleshooting rows describe the capability-aware strategy, the legacy and scan response budgets, the `Ctx={lost}` condition, and that the base-payload fallback warning means the 22-byte base payload was registered because the full 26-byte payload could not be carried. |
+| Protocol documentation | **COMPLETE** | `docs/PROTOCOL_SPEC.md` section 2.12 records the outgoing 22-byte base and 26-byte full MCF composition; the 31-byte legacy total and 24-byte legacy manufacturer payload with Flags AD present; the 33-byte extended packet (3-byte Flags AD, 4-byte manufacturer AD header, 26-byte payload) fitting within `MaxAdvLen` with exact 33 accepted and 32 unavailable; scan response Flags AD omission and 30-byte manufacturer AD entry within 31 bytes; the capability query requiring `SupportedCapabilities` (`MaxAdvLen`, `MaxScnRspLen`) with missing, empty, or wrong-type field failure for both carriers; optional `SupportedSecondaryChannels` missing or `UnknownProperty` as an empty list with a redacted log, successful query, and independent scan response evaluation; experimental carrier confirmation from running bluetoothd version at or above 5.83 (from the `org.bluez` bus-name PID), BlueZ experimental mode enabled (`-E` or `--experimental`), and BlueZ-reported adapter capabilities (`SupportedCapabilities.MaxScnRspLen >= 30` for scan response, non-empty `SupportedSecondaryChannels` for extended advertising), with no server-side D-Bus property confirming client-side support and no probe of `org.bluez.LEAdvertisement1`; missing `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files as inconclusive evidence; carrier-scoped missing-input handling only after a successful capability query for carrier-specific optional evidence; the extended, scan response, and base-payload carrier order; unified fallback triggers (scan response unsupported, support unconfirmed, capability query fails, or registration rejected after carrier-order advancement); base fallback only when no confirmed carrier can carry the full 26-byte payload; the fallback warning; and `[INFERRED]` / `[NEEDS VALIDATION]` confidence notes. |
+| README documentation | **COMPLETE** | `README.md` advertisement notes and troubleshooting rows describe the required and optional capability query handling, runtime BlueZ carrier confirmation from version, experimental mode, and adapter capabilities, missing XML files as inconclusive, carrier-scoped missing-input handling, the legacy, extended, and scan response budgets, the carrier order, the unified fallback triggers, base fallback only when no confirmed carrier can carry the full 26-byte payload, the redacted logs, the base-payload fallback warning, the `Ctx={lost}` condition, and that the 22-byte base payload remains valid without experimental mode. |
+| Setup and doctor guidance | **COMPLETE** | `README.md` setup and doctor sections, `setup::bluez_dropin_guidance_text` (`daemon/src/setup.rs:63-107`), and the doctor `experimental` check (`daemon/src/doctor.rs:491-519`) state that BlueZ experimental mode (`-E` or `--experimental`) is required for the extended advertising and scan-response carriers and that the 22-byte base-payload fallback remains valid without it. |
+
+### Reporter field evidence (issue #23 follow-up)
+
+The follow-up field report on Fedora 45 with BlueZ 5.88, QCA9377, Galaxy S23
+Ultra, and Galaxy Buds3 Pro records the observations below. They are reporter
+field observations from the issue report. No hardware run captured a log or
+reporter confirmation in this repository, so they do not verify the hardware
+checklist items.
+
+| Observation | Reporter evidence | Evidence status |
+|---|---|---|
+| Adapter capability profile | `SupportedCapabilities` reported `MaxAdvLen=31` and `MaxScnRspLen=31` | **REPORTED** (field observation, not independently reproduced) |
+| Optional secondary channels | Querying `SupportedSecondaryChannels` returned `org.freedesktop.DBus.Error.UnknownProperty` and the property was absent from `GetAll` | **REPORTED** (field observation, not independently reproduced) |
+| Installed BlueZ interface XML | `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` were absent | **REPORTED** (field observation, not independently reproduced) |
+| BlueZ experimental mode | Not enabled | **REPORTED** (field observation, not independently reproduced) |
+| Advertisement result | Observed `carrier=base_fallback reason=capability_query_failed full_payload=true`; the 22-byte base advertisement registered within legacy limits | **REPORTED** (field observation, not independently reproduced) |
+
+Under revision 1.2, a missing or `UnknownProperty` `SupportedSecondaryChannels`
+is an empty list and the capability query succeeds, while experimental mode off
+keeps both experimental carriers unconfirmed, so this profile is expected to
+keep a valid base advertisement within legacy limits with the fallback warning.
 
 ### Issue #23 hardware and BlueZ experimental property checks
 
 These checks remain **UNVERIFIED** and **`[NEEDS VALIDATION]`** until a physical
-hardware run records evidence. Documentation review does not verify hardware
-behavior and does not change any hardware status above.
+hardware run records full end-to-end evidence. The reporter field evidence
+above, the documentation review, and the automated tests do not verify hardware
+behavior and do not change any hardware status. No repository hardware run is
+recorded.
 
 | ID | Check | Expected result | Status |
 |---|---|---|---|
-| HW-23-01 | BlueZ 5.83 experimental `ScanResponseManufacturerData` and `SecondaryChannel` property availability and enforcement | The support-confirmation predicate detects actual support; unconfirmed or rejected properties fall back to the 22-byte base payload without a retry loop | **UNVERIFIED** (`[NEEDS VALIDATION]`) |
+| HW-23-01 | BlueZ 5.83 experimental `ScanResponseManufacturerData` and `SecondaryChannel` property availability and enforcement | Experimental carriers are confirmed only from running bluetoothd version at or above 5.83, BlueZ experimental mode enabled, and BlueZ-reported adapter capabilities (`SupportedCapabilities.MaxScnRspLen >= 30` for scan response, non-empty `SupportedSecondaryChannels` for extended advertising); missing installed XML files stay inconclusive; unconfirmed or rejected carriers advance in carrier order and fall back to the 22-byte base payload without a retry loop | **UNVERIFIED** (`[NEEDS VALIDATION]`) |
 | HW-23-02 | Physical advertisement registration and phone behavior across adapters with extended advertising, scan response, or neither capability | The full 26-byte payload is carried through the selected carrier when confirmed; otherwise the 22-byte base payload registers within legacy limits with the fallback warning, and the phone maps and switches the Buds as expected | **UNVERIFIED** (not run on hardware) |
+
+Follow-up checks needed before either item can become **VERIFIED**:
+
+- Run a full end-to-end check on physical hardware for each carrier profile
+  (extended advertising, scan response, and base fallback) with Galaxy Buds and
+  a Samsung phone, confirming the phone maps PSM owner to Buds and switches
+  audio.
+- Re-run on the Fedora 45 / BlueZ 5.88 / QCA9377 profile with BlueZ
+  experimental mode off and on, and record the `advertisement.capability`,
+  `advertisement.optional_property`, `advertisement.carrier.selected`, and
+  `advertisement.fallback` log records plus `seuil doctor` output.
+- Confirm the running bluetoothd version and `-E`/`--experimental` state are
+  read from the `org.bluez` bus-name PID, and that missing
+  `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and
+  `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files do
+  not change carrier selection.
+- Record a hardware run entry with the fields listed under "Hardware run
+  record".

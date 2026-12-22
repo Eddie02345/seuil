@@ -86,3 +86,18 @@ Plan: .agent/main-plan/plan-open-issues-20261218-1452.md
 
 Decision: Query BlueZ advertising capabilities before registration and never submit a legacy payload above the adapter's limit. Prefer extended advertising for the full 26-byte MCF payload, then BlueZ scan response manufacturer data, and fall back to the 22-byte base payload with a warning when scan response is unsupported or rejected. Keep type-1/type-3 parsing unchanged and retain backoff retries only for transient registration collisions.
 Plan: .agent/main-plan/plan-seuil-ble-advertisement-20261221-1909.md
+
+## 2026-12-22: Optional capability property and runtime experimental support evidence
+
+Decision: Require `SupportedCapabilities` (`MaxAdvLen`, `MaxScnRspLen`) in the BlueZ capability query, treat a missing or `UnknownProperty` `SupportedSecondaryChannels` as an empty list with a redacted log while keeping the query successful, and evaluate scan response independently. Confirm experimental `ScanResponseManufacturerData` and `SecondaryChannel` support from runtime BlueZ evidence (bluetoothd version plus D-Bus introspection or property presence) rather than installed XML files, require BlueZ experimental mode enabled for experimental carriers, unify fallback triggers on unsupported, unconfirmed, capability query failure, or registration rejected, and keep the 22-byte base fallback valid.
+Plan: .agent/main-plan/plan-issue-23-capability-fallback-20261222-1250.md
+
+## 2026-12-22: Experimental carrier confirmation via BlueZ version and runtime state
+
+Decision: BlueZ exposes no server-side D-Bus property that confirms client-side `ScanResponseManufacturerData` or `SecondaryChannel` support. Confirm experimental carriers when the running bluetoothd version is at or above 5.83, BlueZ experimental mode is enabled, and BlueZ-reported adapter capabilities show the carrier: `SupportedCapabilities.MaxScnRspLen >= 30` for scan response and non-empty `SupportedSecondaryChannels` for extended advertising. Missing installed XML interface files remain inconclusive, and any absent input or experimental mode off selects the base fallback.
+Plan: .agent/main-plan/plan-issue-23-capability-fallback-20261222-1250.md
+
+## 2026-12-22: Carrier-scoped missing-input and fit-check clarification
+
+Decision: Clarifies the earlier experimental carrier confirmation entry. Carrier-scoped missing-input handling applies only after a successful capability query and only to carrier-specific optional evidence such as `SupportedSecondaryChannels`; a missing or invalid required `SupportedCapabilities` field (`MaxAdvLen`, `MaxScnRspLen`) fails the capability query for both carriers. The base fallback applies only when no confirmed carrier can carry the full 26-byte payload, so an extended carrier that is confirmed but cannot fit the 33-byte packet within `MaxAdvLen` does not block base fallback.
+Plan: .agent/main-plan/plan-issue-23-capability-fallback-20261222-1250.md
