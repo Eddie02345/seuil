@@ -609,6 +609,10 @@ impl PrivateBusCallRecorder {
     }
 }
 
+type ScriptedOptionalRead = Result<OwnedValue, zbus::fdo::Error>;
+type ScriptedGetAll = Result<HashMap<String, OwnedValue>, zbus::fdo::Error>;
+type ScriptedErrorCase<'a> = (&'a str, ScriptedOptionalRead, ScriptedGetAll);
+
 /// Scriptable `org.bluez.LEAdvertisingManager1` fixture state for the private
 /// bus. Each property read and `GetAll` result is controlled independently.
 struct FakeAdvertisingManagerState {
@@ -3962,11 +3966,7 @@ async fn bluez_backend_capability_query_wiring_child() {
 
     // Present-key, other read error, and named GetAll failure classes preserve
     // their exact error names into the conservative profile and base fallback.
-    let error_cases: Vec<(
-        &str,
-        Result<OwnedValue, zbus::fdo::Error>,
-        Result<HashMap<String, OwnedValue>, zbus::fdo::Error>,
-    )> = vec![
+    let error_cases: Vec<ScriptedErrorCase<'_>> = vec![
         (
             DBUS_INVALID_ARGS,
             Err(zbus::fdo::Error::InvalidArgs("present-key InvalidArgs".to_string())),
