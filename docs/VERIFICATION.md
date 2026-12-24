@@ -1,15 +1,18 @@
 # Verification
 
-**Last updated:** 2026-12-22
-**Scope:** Open issue set #10, #11, #12, #13, and #18 (`specs/spec-open-issues-fixes.md`), plus issue #23 documentation review (`specs/spec-ble-advertisement.md`, revision 1.2)
-**Related sources:** `docs/requirements/FR-NFR-seuil-open-issues.md` (`FR-039`, `FR-040`, `NFR-010`), `DECISIONS.md` (2026-12-18 entries); issue #23: `docs/requirements/FR-NFR-seuil-ble-advertisement.md` (`FR-042` to `FR-046`, `NFR-011`), `docs/decisions/008-ble-advertisement-capability-fallback.md`
+**Last updated:** 2026-12-23
+**Scope:** Open issue set #10, #11, #12, #13, and #18 (`specs/spec-open-issues-fixes.md`), plus issue #23 documentation review (`specs/spec-ble-advertisement.md`, revision 1.3)
+**Related sources:** `docs/requirements/FR-NFR-seuil-open-issues.md` (`FR-039`, `FR-040`, `NFR-010`), `DECISIONS.md` (2026-12-18 entries); issue #23: `docs/requirements/FR-NFR-seuil-ble-advertisement.md` (`FR-042` to `FR-046`, `NFR-011`), `docs/decisions/008-ble-advertisement-capability-fallback.md`, `docs/decisions/009-ble-advertisement-capability-detection.md`, `docs/task-plans/task-plan-ble-advertisement-capability-detection-20261223-2335.md`
 
 ## Current status
 
 No physical hardware run has been recorded for this issue set. All items under
 "Hardware verification checklist" remain **UNVERIFIED** until a user runs them on
 a physical Samsung phone with Galaxy Buds and a Linux host and records the
-evidence. Do not report any item passed before that run.
+evidence. Do not report any item passed before that run. No hardware
+verification is claimed for the revision 1.3 capability detection follow-up.
+The reporter's 2026-12-23 follow-up records only an experimental-OFF observation;
+experimental-ON and end-to-end Auto Switch behavior remain unverified.
 
 ## Hardware verification checklist (FR-040)
 
@@ -89,16 +92,17 @@ the unverified hardware run above.
 
 ## Issue #23 documentation review (FR-046)
 
-**Review date:** 2026-12-22
+**Review date:** 2026-12-23
 **Scope:** Protocol, README, and setup/doctor documentation of the revision 1.2
 capability-aware BLE advertisement strategy, runtime BlueZ carrier
 confirmation, byte budgets, unified fallback triggers, and base-payload
-fallback warning.
+fallback warning, plus the revision 1.3 accessible bluetoothd version-probing
+fallback and `GetAll` optional-property presence rules.
 
 | Item | Review result | Evidence |
 |---|---|---|
-| Protocol documentation | **COMPLETE** | `docs/PROTOCOL_SPEC.md` section 2.12 records the outgoing 22-byte base and 26-byte full MCF composition; the 31-byte legacy total and 24-byte legacy manufacturer payload with Flags AD present; the 33-byte extended packet (3-byte Flags AD, 4-byte manufacturer AD header, 26-byte payload) fitting within `MaxAdvLen` with exact 33 accepted and 32 unavailable; scan response Flags AD omission and 30-byte manufacturer AD entry within 31 bytes; the capability query requiring `SupportedCapabilities` (`MaxAdvLen`, `MaxScnRspLen`) with missing, empty, or wrong-type field failure for both carriers; optional `SupportedSecondaryChannels` missing or `UnknownProperty` as an empty list with a redacted log, successful query, and independent scan response evaluation; experimental carrier confirmation from running bluetoothd version at or above 5.83 (from the `org.bluez` bus-name PID), BlueZ experimental mode enabled (`-E` or `--experimental`), and BlueZ-reported adapter capabilities (`SupportedCapabilities.MaxScnRspLen >= 30` for scan response, non-empty `SupportedSecondaryChannels` for extended advertising), with no server-side D-Bus property confirming client-side support and no probe of `org.bluez.LEAdvertisement1`; missing `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files as inconclusive evidence; carrier-scoped missing-input handling only after a successful capability query for carrier-specific optional evidence; the extended, scan response, and base-payload carrier order; unified fallback triggers (scan response unsupported, support unconfirmed, capability query fails, or registration rejected after carrier-order advancement); base fallback only when no confirmed carrier can carry the full 26-byte payload; the fallback warning; and `[INFERRED]` / `[NEEDS VALIDATION]` confidence notes. |
-| README documentation | **COMPLETE** | `README.md` advertisement notes and troubleshooting rows describe the required and optional capability query handling, runtime BlueZ carrier confirmation from version, experimental mode, and adapter capabilities, missing XML files as inconclusive, carrier-scoped missing-input handling, the legacy, extended, and scan response budgets, the carrier order, the unified fallback triggers, base fallback only when no confirmed carrier can carry the full 26-byte payload, the redacted logs, the base-payload fallback warning, the `Ctx={lost}` condition, and that the 22-byte base payload remains valid without experimental mode. |
+| Protocol documentation | **COMPLETE** | `docs/PROTOCOL_SPEC.md` section 2.12 records the outgoing 22-byte base and 26-byte full MCF composition; the 31-byte legacy total and 24-byte legacy manufacturer payload with Flags AD present; the 33-byte extended packet (3-byte Flags AD, 4-byte manufacturer AD header, 26-byte payload) fitting within `MaxAdvLen` with exact 33 accepted and 32 unavailable; scan response Flags AD omission and 30-byte manufacturer AD entry within 31 bytes; the capability query requiring `SupportedCapabilities` (`MaxAdvLen`, `MaxScnRspLen`) with missing, empty, or wrong-type field failure for both carriers; optional `SupportedSecondaryChannels` missing or `UnknownProperty`/`InvalidArgs` as an empty list with a redacted log when `GetAll` lacks the key, with a successful read keeping its value even when `GetAll` omits the key, and failure with the error name for a present key, other error names, named `GetAll` failure, or separate property read failure; experimental carrier confirmation from running bluetoothd version at or above 5.83 (from the `org.bluez` bus-name PID), BlueZ experimental mode enabled (`-E` or `--experimental`), and BlueZ-reported adapter capabilities (`SupportedCapabilities.MaxScnRspLen >= 30` for scan response, non-empty `SupportedSecondaryChannels` for extended advertising), with no server-side D-Bus property confirming client-side support and no probe of `org.bluez.LEAdvertisement1`; missing `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files as inconclusive evidence; carrier-scoped missing-input handling only after a successful capability query for carrier-specific optional evidence; the extended, scan response, and base-payload carrier order; unified fallback triggers (scan response unsupported, support unconfirmed, capability query fails, or registration rejected after carrier-order advancement); base fallback only when no confirmed carrier can carry the full 26-byte payload; the fallback warning; and `[INFERRED]` / `[NEEDS VALIDATION]` confidence notes. Revision 1.3 records the ordered accessible bluetoothd version probing from the `org.bluez` PID (`GetConnectionUnixProcessID` on `/org/freedesktop/DBus`), `/proc/<pid>/exe` readlink target then absolute `/proc/<pid>/cmdline` argv[0] then known paths then `PATH`, candidate skip rules, numeric major.minor comparison, redacted version-unavailable reason only after every candidate fails, and PID lookup failure skipping `/proc/<pid>` candidates while leaving experimental mode unconfirmed. |
+| README documentation | **COMPLETE** | `README.md` advertisement notes and troubleshooting rows describe the required and optional capability query handling, `GetAll` presence resolution on `org.bluez.LEAdvertisingManager1` (successful value kept when `GetAll` omits the key; `UnknownProperty`/`InvalidArgs` absent with an empty list and redacted notice only when `GetAll` lacks the key; failure with the error name for a present key, other error names, named `GetAll` failure, or separate property read failure; no message-text parsing), runtime BlueZ carrier confirmation from version, experimental mode, and adapter capabilities, missing XML files as inconclusive, carrier-scoped missing-input handling, the ordered accessible bluetoothd version-probe fallback and PID lookup failure behavior, the legacy, extended, and scan response budgets, the carrier order, the unified fallback triggers, base fallback only when no confirmed carrier can carry the full 26-byte payload, the redacted `advertisement.capability`, `advertisement.optional_property`, `advertisement.version_probe`, `advertisement.carrier.selected`, `advertisement.fallback`, and `advertisement.registration` logs, the base-payload fallback warning, the `Ctx={lost}` condition, and that the 22-byte base payload remains valid without experimental mode. |
 | Setup and doctor guidance | **COMPLETE** | `README.md` setup and doctor sections, `setup::bluez_dropin_guidance_text` (`daemon/src/setup.rs:63-107`), and the doctor `experimental` check (`daemon/src/doctor.rs:491-519`) state that BlueZ experimental mode (`-E` or `--experimental`) is required for the extended advertising and scan-response carriers and that the 22-byte base-payload fallback remains valid without it. |
 
 ### Reporter field evidence (issue #23 follow-up)
@@ -122,6 +126,34 @@ is an empty list and the capability query succeeds, while experimental mode off
 keeps both experimental carriers unconfirmed, so this profile is expected to
 keep a valid base advertisement within legacy limits with the fallback warning.
 
+### Reporter follow-up field evidence (2026-12-23)
+
+The 2026-12-23 follow-up report on Fedora 45 with BlueZ 5.88, QCA9377, Galaxy
+S23 Ultra, and Galaxy Buds3 Pro, after PR #25 (`9ce34a3`), records the
+observations below. They are reporter field observations from issue #23. No
+hardware run captured a log or reporter confirmation in this repository, so
+they do not verify the hardware checklist items or claim experimental-ON or
+Auto Switch verification.
+
+| Observation | Reporter evidence | Evidence status |
+|---|---|---|
+| Unprivileged bluetoothd version probe | Unprivileged `seuil` could not execute `/proc/<pid>/exe --version` (Permission denied), so `bluetoothd_version` was `None`; `/usr/libexec/bluetooth/bluetoothd --version` returned `5.88` | **REPORTED** (field observation, not independently reproduced) |
+| Optional `SupportedSecondaryChannels` presence | The property appears in introspection but is absent from `GetAll`; its direct read returned `org.freedesktop.DBus.Error.InvalidArgs` with message text `No such property 'SupportedSecondaryChannels'` | **REPORTED** (field observation, not independently reproduced) |
+| BlueZ experimental mode and advertisement result (OFF run) | Experimental mode was off; the advertiser selected `carrier=base_fallback reason=capability_query_failed` | **REPORTED** (field observation, not independently reproduced) |
+| Experimental-ON and end-to-end Auto Switch | The reporter has not completed the experimental-ON or end-to-end Auto Switch run | **NOT REPORTED** (unverified) |
+
+Under revision 1.3, an unprivileged `/proc/<pid>/exe` permission failure skips
+that candidate and continues probing; the known path
+`/usr/libexec/bluetooth/bluetoothd` (or a `PATH` candidate) is expected to
+resolve version 5.88, and an `InvalidArgs` read of `SupportedSecondaryChannels`
+with `GetAll` lacking the key is treated as an empty list with the redacted
+`advertisement.optional_property` notice while keeping the capability query
+successful. With experimental mode off, both experimental carriers remain
+unconfirmed, so the 22-byte base payload fallback applies with the fallback
+warning. These are expected behavior statements under revision 1.3; the
+reporter's next run, experimental-ON behavior, end-to-end Auto Switch behavior,
+and all hardware checks remain unverified.
+
 ### Issue #23 hardware and BlueZ experimental property checks
 
 These checks remain **UNVERIFIED** and **`[NEEDS VALIDATION]`** until a physical
@@ -132,7 +164,7 @@ recorded.
 
 | ID | Check | Expected result | Status |
 |---|---|---|---|
-| HW-23-01 | BlueZ 5.83 experimental `ScanResponseManufacturerData` and `SecondaryChannel` property availability and enforcement | Experimental carriers are confirmed only from running bluetoothd version at or above 5.83, BlueZ experimental mode enabled, and BlueZ-reported adapter capabilities (`SupportedCapabilities.MaxScnRspLen >= 30` for scan response, non-empty `SupportedSecondaryChannels` for extended advertising); missing installed XML files stay inconclusive; unconfirmed or rejected carriers advance in carrier order and fall back to the 22-byte base payload without a retry loop | **UNVERIFIED** (`[NEEDS VALIDATION]`) |
+| HW-23-01 | BlueZ 5.83 experimental `ScanResponseManufacturerData` and `SecondaryChannel` property availability and enforcement | Experimental carriers are confirmed only from running bluetoothd version at or above 5.83 probed through ordered accessible candidate executables (`/proc/<pid>/exe` readlink target, absolute `/proc/<pid>/cmdline` argv[0], known paths, `PATH` directories, skipping inaccessible, failing, timed-out, or unparseable candidates, first parseable numeric major.minor wins, unknown with redacted version-unavailable reason only after every candidate fails; PID lookup failure skips `/proc/<pid>` candidates and leaves experimental mode unconfirmed), BlueZ experimental mode enabled, and BlueZ-reported adapter capabilities (`SupportedCapabilities.MaxScnRspLen >= 30` for scan response, non-empty `SupportedSecondaryChannels` for extended advertising); `GetAll` on `org.bluez.LEAdvertisingManager1` resolves optional-property absence, a successful read keeps its value even when `GetAll` omits the key, `UnknownProperty` or `InvalidArgs` is absent with an empty list and redacted notice only when `GetAll` lacks the key, and a present key, other error name, named `GetAll` failure, or separate property-read failure fails the query with the error name without parsing D-Bus message text; missing installed XML files stay inconclusive; unconfirmed or rejected carriers advance in carrier order and fall back to the 22-byte base payload without a retry loop | **UNVERIFIED** (`[NEEDS VALIDATION]`) |
 | HW-23-02 | Physical advertisement registration and phone behavior across adapters with extended advertising, scan response, or neither capability | The full 26-byte payload is carried through the selected carrier when confirmed; otherwise the 22-byte base payload registers within legacy limits with the fallback warning, and the phone maps and switches the Buds as expected | **UNVERIFIED** (not run on hardware) |
 
 Follow-up checks needed before either item can become **VERIFIED**:
@@ -143,8 +175,19 @@ Follow-up checks needed before either item can become **VERIFIED**:
   audio.
 - Re-run on the Fedora 45 / BlueZ 5.88 / QCA9377 profile with BlueZ
   experimental mode off and on, and record the `advertisement.capability`,
-  `advertisement.optional_property`, `advertisement.carrier.selected`, and
-  `advertisement.fallback` log records plus `seuil doctor` output.
+  `advertisement.optional_property`, `advertisement.version_probe`,
+  `advertisement.carrier.selected`, and `advertisement.fallback` log records
+  plus `seuil doctor` output. Experimental-ON and end-to-end Auto Switch
+  remain unverified until that run is recorded.
+- Confirm unprivileged `seuil` version probing skips an inaccessible
+  `/proc/<pid>/exe` candidate, resolves `5.88` from a known path or `PATH`
+  candidate, and logs `advertisement.version_probe` only after every candidate
+  fails, with a PID lookup failure leaving experimental mode unconfirmed.
+- Confirm an `InvalidArgs` or `UnknownProperty` `SupportedSecondaryChannels`
+  read with `GetAll` lacking the key logs the redacted
+  `advertisement.optional_property` notice, keeps the capability query
+  successful, and leaves scan response evaluated independently, while a present
+  key or other named error fails the query.
 - Confirm the running bluetoothd version and `-E`/`--experimental` state are
   read from the `org.bluez` bus-name PID, and that missing
   `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and

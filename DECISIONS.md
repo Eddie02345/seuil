@@ -101,3 +101,18 @@ Plan: .agent/main-plan/plan-issue-23-capability-fallback-20261222-1250.md
 
 Decision: Clarifies the earlier experimental carrier confirmation entry. Carrier-scoped missing-input handling applies only after a successful capability query and only to carrier-specific optional evidence such as `SupportedSecondaryChannels`; a missing or invalid required `SupportedCapabilities` field (`MaxAdvLen`, `MaxScnRspLen`) fails the capability query for both carriers. The base fallback applies only when no confirmed carrier can carry the full 26-byte payload, so an extended carrier that is confirmed but cannot fit the 33-byte packet within `MaxAdvLen` does not block base fallback.
 Plan: .agent/main-plan/plan-issue-23-capability-fallback-20261222-1250.md
+
+## 2026-12-23: Accessible bluetoothd version probe fallback
+
+Decision: Resolve the running bluetoothd executable from `/proc/<pid>/exe` readlink target, then `/proc/<pid>/cmdline` argv[0], then known bluetoothd paths (`/usr/libexec/bluetooth/bluetoothd`, `/usr/lib/bluetooth/bluetoothd`, `/usr/sbin/bluetoothd`) and PATH. Run `--version` on the first accessible executable; if every candidate fails, log a redacted reason and treat the bluetoothd version as unknown so experimental carriers stay unconfirmed and the base fallback remains selected.
+Plan: .agent/main-plan/plan-issue-23-capability-detection-20261223-2335.md
+
+## 2026-12-23: Optional property presence verified with GetAll
+
+Decision: Query `GetAll` on `org.bluez.LEAdvertisingManager1` to determine whether `SupportedSecondaryChannels` is present. Treat `UnknownProperty` or `InvalidArgs` on that property read as an absent optional property only when `GetAll` lacks that key, with the redacted optional-property notice and an empty list. Fail the capability query when the key is present, when another property errors, when the error name is unrelated, or when `GetAll` fails; never parse D-Bus message text.
+Plan: .agent/main-plan/plan-issue-23-capability-detection-20261223-2335.md
+
+## 2026-12-24: Version probe skips failing candidates and PID failure leaves experimental mode unconfirmed
+
+Decision: Clarifies the 2026-12-23 version-probe entry. A candidate whose `--version` run cannot spawn, fails, times out, or yields no parseable numeric major.minor version is skipped, and probing continues in resolution order to the next candidate; the first candidate with a parseable version wins, and the version is unknown only when every candidate fails. If the PID lookup fails, experimental mode stays unconfirmed even when a later known-path or PATH candidate yields a version at or above 5.83, because runtime process arguments are unavailable, so experimental carriers stay unconfirmed and base fallback applies.
+Plan: .agent/main-plan/plan-issue-23-capability-detection-20261223-2335.md
