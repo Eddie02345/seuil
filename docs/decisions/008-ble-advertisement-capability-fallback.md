@@ -15,7 +15,9 @@ Querying `SupportedSecondaryChannels` returned
 and `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files
 were absent, and BlueZ experimental mode was not enabled.
 
-Requirements revision 1.2 is the source of truth:
+Requirements revision 1.2 is the source of truth for this decision, amended by
+revision 1.3 for accessible bluetoothd version probing and `GetAll`-based
+optional-property presence:
 `docs/requirements/BRD-seuil-ble-advertisement.md` (BR-009),
 `docs/requirements/URD-seuil-ble-advertisement.md` (UR-013), and
 `docs/requirements/FR-NFR-seuil-ble-advertisement.md` (FR-042 to FR-046,
@@ -24,7 +26,10 @@ decision replace runtime D-Bus introspection with confirmation from running
 bluetoothd version at or above 5.83, BlueZ experimental mode enabled, and
 BlueZ-reported adapter capabilities, because BlueZ exposes no server-side
 D-Bus property that confirms client-side `ScanResponseManufacturerData` or
-`SecondaryChannel` support.
+`SecondaryChannel` support. Revision 1.3 replaces `UnknownProperty`-only
+optional-property wording with the `GetAll` presence contract and defines the
+accessible version-probe resolution order recorded in
+`docs/decisions/009-ble-advertisement-capability-detection.md`.
 
 ## Decision
 Amend the capability query, experimental support confirmation, carrier
@@ -34,12 +39,22 @@ selection, and documentation as follows:
   capability query and fail the query when it is absent, unreadable, or lacks
   `MaxAdvLen` or `MaxScnRspLen` because the field is missing, the entry is
   empty, or the value has the wrong type.
-- Treat a missing or `UnknownProperty` `SupportedSecondaryChannels` as an empty
-  list, log the missing optional property without payload, account, or
-  credential data, keep the capability query successful, and evaluate scan
-  response support independently of `SupportedSecondaryChannels`.
+- Treat a missing or `UnknownProperty`/`InvalidArgs` `SupportedSecondaryChannels`
+  as an empty list only when `GetAll` on `org.bluez.LEAdvertisingManager1` lacks
+  the key, while a successful property read returns its value even when `GetAll`
+  omits the key; log the redacted optional-property notice without payload,
+  account, or credential data, keep the capability query successful, and
+  evaluate scan response support independently of `SupportedSecondaryChannels`.
+  Fail the capability query with the error name only when that read returned
+  `UnknownProperty` or `InvalidArgs` and `GetAll` contains the key, when that
+  read returned another error name, when `GetAll` fails with a named error, or
+  when a separate property read on another property fails with its error name;
+  never parse D-Bus message text.
 - Confirm experimental `ScanResponseManufacturerData` and `SecondaryChannel`
-  carriers only when the running bluetoothd version is at or above 5.83, BlueZ
+  carriers only when the running bluetoothd version (resolved through the
+  accessible candidate probe order in
+  `docs/decisions/009-ble-advertisement-capability-detection.md` and compared
+  numerically from `--version` stdout) is at or above 5.83, BlueZ
   experimental mode is enabled, and BlueZ-reported adapter capabilities show
   the carrier (`SupportedCapabilities.MaxScnRspLen >= 30` for scan response;
   non-empty `SupportedSecondaryChannels` for extended advertising), because
@@ -52,10 +67,14 @@ selection, and documentation as follows:
   determined from bluetoothd `-E` or `--experimental` process arguments. When
   experimental mode is off, treat the experimental properties as unavailable so
   scan response and extended advertising are unconfirmed and the 22-byte base
-  fallback remains valid. Record the requirement in the protocol
-  notes in this step; README, setup, and doctor guidance will mention enabling
-  BlueZ experimental mode for extended and scan-response carriers while
-  keeping the base fallback valid and land in a later documentation step.
+  fallback remains valid. If the PID lookup fails, experimental mode is
+  unconfirmed because a config file value alone is not runtime confirmation, so
+  experimental carriers stay unconfirmed and the base fallback applies even
+  when a known-path or `PATH` candidate yields a version at or above 5.83.
+  Record the requirement in the protocol notes in this step; README, setup,
+  and doctor guidance will mention enabling BlueZ experimental mode for
+  extended and scan-response carriers while keeping the base fallback valid and
+  land in a later documentation step.
 - Apply carrier-scoped missing-input handling only after a successful
   capability query and only to carrier-specific optional confirmation evidence
   such as `SupportedSecondaryChannels` for extended advertising: an absent
@@ -87,9 +106,11 @@ selection, and documentation as follows:
   `MaxAdvLen`, `MaxScnRspLen`, empty entry, or wrong-type value leaves carrier
   fit unknown and must fail the query conservatively.
 - `SupportedSecondaryChannels` is optional on BlueZ 5.88 QCA9377. Failing the
-  whole capability query on its absence or `UnknownProperty` response discards
-  usable `SupportedCapabilities` data and can disable scan response even when
-  scan response support is independent.
+  whole capability query on its absence or `UnknownProperty`/`InvalidArgs`
+  response discards usable `SupportedCapabilities` data and can disable scan
+  response even when scan response support is independent; `GetAll` key
+  presence distinguishes an absent optional property from a present property
+  whose read fails.
 - BlueZ exposes no server-side D-Bus property that confirms client-side
   `ScanResponseManufacturerData` or `SecondaryChannel` support, so confirmation
   uses the running bluetoothd version at or above 5.83, BlueZ experimental mode
@@ -115,9 +136,10 @@ selection, and documentation as follows:
   data and avoids an off-by-two-byte error at the `MaxAdvLen` boundary.
 
 ## Alternatives Considered
-- Keep treating missing or `UnknownProperty` `SupportedSecondaryChannels` as a
-  capability query failure. Rejected: discards valid `SupportedCapabilities`
-  data and disables independently usable scan response.
+- Keep treating missing or `UnknownProperty`/`InvalidArgs` `SupportedSecondaryChannels`
+  as a capability query failure. Rejected: discards valid `SupportedCapabilities`
+  data and disables independently usable scan response when `GetAll` shows the
+  key is absent.
 - Treat missing `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml`
   and `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files
   as proof the experimental properties are absent. Rejected: missing installed
@@ -146,10 +168,13 @@ selection, and documentation as follows:
   response or base fallback as available.
 
 ## Consequences
-- Positive: BlueZ 5.88 QCA9377 profiles with a missing or `UnknownProperty`
-  `SupportedSecondaryChannels` keep a successful capability query and evaluate
-  scan response independently; carrier availability is confirmed from running
-  bluetoothd version at or above 5.83, BlueZ experimental mode, and
+- Positive: BlueZ 5.88 QCA9377 profiles with a missing or
+  `UnknownProperty`/`InvalidArgs` `SupportedSecondaryChannels` absent from
+  `GetAll` keep a successful capability query, keep a successful property read
+  value even when `GetAll` omits the key, and evaluate scan response
+  independently; carrier availability is confirmed from running
+  bluetoothd version at or above 5.83 (resolved through the accessible
+  version-probe order in decision 009), BlueZ experimental mode, and
   BlueZ-reported adapter capabilities; carrier-scoped missing-input handling
   leaves only the affected carrier unconfirmed; the base fallback applies only
   when no confirmed carrier can carry the full payload; experimental mode off
@@ -180,7 +205,10 @@ selection, and documentation as follows:
 - Acceptance: SC-108, SC-109, SC-110, SC-111
 - Decision log entries: `DECISIONS.md` (2026-12-22: Experimental carrier
   confirmation via BlueZ version and runtime state; Carrier-scoped missing-input
-  and fit-check clarification)
+  and fit-check clarification; 2026-12-23: Accessible bluetoothd version probe
+  fallback; Optional property presence verified with GetAll)
+- Amendment record: `009-ble-advertisement-capability-detection.md` (revision
+  1.3 accessible version probing and `GetAll` optional-property contract)
 
 ## Related Decisions
 - `007-ble-advertisement-budget.md` (capability-aware BLE advertisement budget

@@ -14,7 +14,10 @@
 //! retry loop, and adapter-not-ready reports failure without advancing.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fmt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +78,21 @@ const UNKNOWN_PROPERTY_ERROR: &str = "org.freedesktop.DBus.Error.UnknownProperty
 /// Requirement key for the optional `SupportedSecondaryChannels` property.
 const SUPPORTED_SECONDARY_CHANNELS_PROPERTY: &str = "SupportedSecondaryChannels";
 
+/// Known bluetoothd executable paths probed after `/proc/<pid>` candidates.
+/// [FR-042][NFR-011]
+const KNOWN_BLUETOOTHD_PATHS: &[&str] = &[
+    "/usr/libexec/bluetooth/bluetoothd",
+    "/usr/lib/bluetooth/bluetoothd",
+    "/usr/sbin/bluetoothd",
+];
+
+/// Two-second timeout for each bluetoothd `--version` candidate probe,
+/// `GetConnectionUnixProcessID`, property read, and `GetAll` query.
+const BLUETOOTHD_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Redacted error name reported when a capability property read times out.
+const CAPABILITY_PROBE_TIMEOUT_ERROR: &str = "capability_probe_timeout";
+
 /// Initial delay for transient-collision retries under the existing policy.
 pub const REGISTRATION_BACKOFF_START: Duration = Duration::from_secs(1);
 /// Maximum delay for transient-collision retries.
@@ -85,12 +103,17 @@ pub const REGISTRATION_BACKOFF_MAX: Duration = Duration::from_secs(60);
 ///
 /// Installed D-Bus XML presence is recorded only as inconclusive evidence; the
 /// running bluetoothd PID, version, and experimental mode are collected from
-/// the `org.bluez` bus name and `/proc`. Unreadable evidence maps to
-/// conservative defaults.
+/// the `org.bluez` bus name, `/proc`, ordered `/proc`, known-path, and `PATH`
+/// executable candidates, and their `--version` stdout. Unreadable evidence
+/// maps to conservative defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeBlueZEvidence {
     pub bluetoothd_pid: Option<u32>,
     pub bluetoothd_version: Option<String>,
+    /// Winning bluetoothd candidate stage label, or `None` when unresolved.
+    pub bluetoothd_candidate: Option<String>,
+    /// Redacted reason token set only after every candidate failed.
+    pub version_unavailable_reason: Option<String>,
     pub experimental_mode: bool,
     pub installed_xml_files_present: bool,
 }
@@ -107,6 +130,10 @@ pub struct SupportedCapabilities {
     pub max_scn_rsp_len: u8,
     pub supported_secondary_channels: Vec<String>,
     pub optional_property_missing: bool,
+    /// Preserved D-Bus error name when the optional property was treated as absent.
+    pub optional_property_error_name: Option<String>,
+    /// Whether `GetAll` reported the optional property key, when `GetAll` ran.
+    pub optional_property_get_all_key_present: Option<bool>,
     pub runtime_evidence: RuntimeBlueZEvidence,
 }
 
@@ -131,6 +158,8 @@ impl CapabilityProfile {
                 max_scn_rsp_len: 0,
                 supported_secondary_channels: Vec::new(),
                 optional_property_missing: false,
+                optional_property_error_name: None,
+                optional_property_get_all_key_present: None,
                 runtime_evidence: RuntimeBlueZEvidence::default(),
             },
             query_succeeded: false,
@@ -186,18 +215,33 @@ impl CapabilityProfile {
 }
 
 /// Parse a BlueZ version string such as `5.83` or `5.83.1`.
+///
+/// Every dot-separated component must be ASCII digits, with at least major and
+/// minor components; suffixes and control characters are rejected.
 pub fn parse_bluez_version(version: &str) -> Option<(u16, u16)> {
     let token = version.split_whitespace().last()?;
     let mut parts = token.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    Some((major, minor))
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if !is_numeric_version_component(major) || !is_numeric_version_component(minor) {
+        return None;
+    }
+    if !parts.all(is_numeric_version_component) {
+        return None;
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-/// Extract the version token from `/proc/<pid>/exe --version` output.
+fn is_numeric_version_component(component: &str) -> bool {
+    !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Extract the version token from bluetoothd `--version` stdout output.
 ///
-/// Returns the trimmed last whitespace token only when `parse_bluez_version`
-/// accepts it; empty or unparseable output yields `None`.
+/// The output comes from probing ordered `/proc/<pid>` candidates, known
+/// bluetoothd paths, and `PATH` directories. Returns the trimmed last
+/// whitespace token only when `parse_bluez_version` accepts it; empty or
+/// unparseable output yields `None`.
 pub fn parse_bluetoothd_version_output(output: &str) -> Option<String> {
     let token = output.split_whitespace().last()?;
     parse_bluez_version(token)?;
@@ -215,6 +259,193 @@ pub fn experimental_flag_in_cmdline(cmdline: &[u8]) -> bool {
         .any(|argument| argument == b"-E" || argument == b"--experimental")
 }
 
+/// Origin stage of a bluetoothd version-probe candidate. [FR-042][NFR-011]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BluetoothdCandidateStage {
+    ProcExe,
+    ProcCmdline,
+    KnownPath,
+    Path,
+}
+
+impl BluetoothdCandidateStage {
+    /// Redacted stage label safe for logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProcExe => "proc_exe",
+            Self::ProcCmdline => "proc_cmdline",
+            Self::KnownPath => "known_path",
+            Self::Path => "path",
+        }
+    }
+}
+
+/// Accessible-candidate probe entry for the bluetoothd executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothdVersionCandidate {
+    pub path: PathBuf,
+    pub stage: BluetoothdCandidateStage,
+}
+
+/// Outcome of probing the ordered bluetoothd version candidates.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BluetoothdVersionProbe {
+    pub version: Option<String>,
+    pub candidate_path: Option<PathBuf>,
+    pub candidate_stage: Option<BluetoothdCandidateStage>,
+    pub attempted_stages: Vec<BluetoothdCandidateStage>,
+    pub version_unavailable_reason: Option<String>,
+}
+
+/// Build the ordered bluetoothd version-probe candidates structurally.
+///
+/// [FR-042][NFR-011] Order: `/proc/<pid>/exe` readlink target, absolute
+/// `/proc/<pid>/cmdline` argv[0], the known bluetoothd paths, then absolute
+/// `PATH` directories (relative entries are omitted). Both `/proc/<pid>`
+/// entries require a resolved PID. This seam performs no filesystem access;
+/// existence and accessibility are decided when each candidate is probed.
+pub fn bluetoothd_version_candidates(
+    pid: Option<u32>,
+    proc_exe_target: Option<&Path>,
+    cmdline: Option<&[u8]>,
+    path_env: Option<&OsStr>,
+) -> Vec<BluetoothdVersionCandidate> {
+    let mut candidates = Vec::new();
+    if pid.is_some() {
+        if let Some(target) = proc_exe_target {
+            candidates.push(BluetoothdVersionCandidate {
+                path: target.to_path_buf(),
+                stage: BluetoothdCandidateStage::ProcExe,
+            });
+        }
+        if let Some(argv0) = cmdline.and_then(|bytes| {
+            let first = bytes.split(|byte| *byte == 0).next()?;
+            std::str::from_utf8(first).ok()
+        }) && argv0.starts_with('/')
+        {
+            candidates.push(BluetoothdVersionCandidate {
+                path: PathBuf::from(argv0),
+                stage: BluetoothdCandidateStage::ProcCmdline,
+            });
+        }
+    }
+    for path in KNOWN_BLUETOOTHD_PATHS {
+        candidates.push(BluetoothdVersionCandidate {
+            path: PathBuf::from(path),
+            stage: BluetoothdCandidateStage::KnownPath,
+        });
+    }
+    if let Some(path_env) = path_env {
+        for directory in std::env::split_paths(path_env) {
+            if directory.is_absolute() {
+                candidates.push(BluetoothdVersionCandidate {
+                    path: directory.join("bluetoothd"),
+                    stage: BluetoothdCandidateStage::Path,
+                });
+            }
+        }
+    }
+    candidates
+}
+
+/// Probe candidate executables in order and return the first parseable
+/// numeric major.minor version. [FR-042][NFR-011]
+///
+/// Candidates must resolve to a canonical absolute regular executable that is
+/// not group or world writable. Candidates that cannot be spawned, exit
+/// non-zero, time out, emit empty or non-UTF-8 stdout, or yield unparseable
+/// output are skipped. The redacted unavailable reason is set only after every
+/// candidate fails.
+#[allow(dead_code)] // Public probe seam used by tests.
+pub async fn probe_bluetoothd_version_from_candidates(
+    candidates: &[BluetoothdVersionCandidate],
+    timeout: Duration,
+) -> BluetoothdVersionProbe {
+    probe_bluetoothd_version_from_candidates_for_owner(candidates, timeout, None).await
+}
+
+async fn probe_bluetoothd_version_from_candidates_for_owner(
+    candidates: &[BluetoothdVersionCandidate],
+    timeout: Duration,
+    required_owner: Option<u32>,
+) -> BluetoothdVersionProbe {
+    let mut probe = BluetoothdVersionProbe::default();
+    for candidate in candidates {
+        if !probe.attempted_stages.contains(&candidate.stage) {
+            probe.attempted_stages.push(candidate.stage);
+        }
+        let Some(stdout) =
+            bluetoothd_version_stdout(&candidate.path, timeout, required_owner).await
+        else {
+            continue;
+        };
+        if let Some(version) = parse_bluetoothd_version_output(&stdout) {
+            probe.version = Some(version);
+            probe.candidate_path = Some(candidate.path.clone());
+            probe.candidate_stage = Some(candidate.stage);
+            return probe;
+        }
+    }
+    probe.version_unavailable_reason = Some(if candidates.is_empty() {
+        "no_candidates_available".to_owned()
+    } else {
+        "all_candidates_failed".to_owned()
+    });
+    probe
+}
+
+async fn secure_bluetoothd_executable(path: &Path, required_owner: Option<u32>) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let canonical = tokio::fs::canonicalize(path).await.ok()?;
+    if !canonical.is_absolute() {
+        return None;
+    }
+    let metadata = tokio::fs::metadata(&canonical).await.ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o111 == 0 || mode & 0o022 != 0 {
+        return None;
+    }
+    if let Some(owner) = required_owner
+        && metadata.uid() != owner
+    {
+        return None;
+    }
+    Some(canonical)
+}
+
+async fn bluetoothd_version_stdout(
+    path: &Path,
+    timeout: Duration,
+    required_owner: Option<u32>,
+) -> Option<String> {
+    let executable = secure_bluetoothd_executable(path, required_owner).await?;
+    let output = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new(executable)
+            .arg("--version")
+            .env_clear()
+            .current_dir("/")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    if stdout.trim().is_empty() {
+        return None;
+    }
+    Some(stdout)
+}
+
 /// Build runtime BlueZ evidence from probed process inputs. [FR-042]
 pub fn runtime_bluez_evidence(
     bluetoothd_pid: Option<u32>,
@@ -225,6 +456,8 @@ pub fn runtime_bluez_evidence(
     RuntimeBlueZEvidence {
         bluetoothd_pid,
         bluetoothd_version: version_output.and_then(parse_bluetoothd_version_output),
+        bluetoothd_candidate: None,
+        version_unavailable_reason: None,
         experimental_mode: cmdline.is_some_and(experimental_flag_in_cmdline),
         installed_xml_files_present,
     }
@@ -287,41 +520,82 @@ fn required_capability_byte(
     }
 }
 
-/// Map the optional `SupportedSecondaryChannels` property read onto a channel
-/// list and a missing-property notice flag.
+/// Result of the optional `SupportedSecondaryChannels` property read and
+/// `GetAll` key-presence check. [FR-042]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OptionalSecondaryChannels {
+    pub channels: Vec<String>,
+    pub optional_property_missing: bool,
+    pub optional_property_error_name: Option<String>,
+    pub get_all_key_present: Option<bool>,
+}
+
+/// Map the optional `SupportedSecondaryChannels` property read and `GetAll`
+/// key presence onto the channel list and notice state.
 ///
-/// [FR-042] A missing property or an `UnknownProperty` read error becomes an
-/// empty list with the notice flag set while the capability query stays
-/// successful. A present `as` array ignores empty or blank entries and clears
-/// the notice. Wrong-typed values and any other read error fail the query.
+/// [FR-042] A named `GetAll` failure fails the query with that error name. A
+/// successful `as` array read keeps its value even when `GetAll` omits the key,
+/// ignores empty or blank entries, and clears the missing notice. Read errors
+/// `UnknownProperty` and `InvalidArgs` mean absent only when `GetAll` lacks the
+/// key; present-key, other error names, and wrong-typed values fail the query
+/// with the exact error name. D-Bus message text is never parsed.
 pub fn parse_supported_secondary_channels(
-    value: Option<&zbus::zvariant::OwnedValue>,
+    read_value: Option<&zbus::zvariant::OwnedValue>,
     read_error_name: Option<&str>,
-) -> Result<(Vec<String>, bool), CapabilityQueryError> {
+    get_all: Option<&HashMap<String, zbus::zvariant::OwnedValue>>,
+    get_all_error_name: Option<&str>,
+) -> Result<OptionalSecondaryChannels, CapabilityQueryError> {
+    if let Some(error_name) = get_all_error_name {
+        return Err(CapabilityQueryError::new(error_name));
+    }
+    let get_all_key_present =
+        get_all.map(|properties| properties.contains_key(SUPPORTED_SECONDARY_CHANNELS_PROPERTY));
+    if let Some(value) = read_value {
+        if value.value_signature().to_string() != "as" {
+            return Err(CapabilityQueryError::new(
+                "invalid_SupportedSecondaryChannels",
+            ));
+        }
+        let owned = value
+            .try_clone()
+            .map_err(|_| CapabilityQueryError::new("invalid_SupportedSecondaryChannels"))?;
+        let entries = Vec::<String>::try_from(owned)
+            .map_err(|_| CapabilityQueryError::new("invalid_SupportedSecondaryChannels"))?;
+        let channels = entries
+            .into_iter()
+            .filter(|entry| !entry.trim().is_empty())
+            .collect();
+        return Ok(OptionalSecondaryChannels {
+            channels,
+            optional_property_missing: false,
+            optional_property_error_name: None,
+            get_all_key_present,
+        });
+    }
     if let Some(error_name) = read_error_name {
-        if error_name == UNKNOWN_PROPERTY_ERROR {
-            return Ok((Vec::new(), true));
+        if (error_name == UNKNOWN_PROPERTY_ERROR || error_name == ERR_DBUS_INVALID_ARGS)
+            && get_all_key_present == Some(false)
+        {
+            return Ok(OptionalSecondaryChannels {
+                channels: Vec::new(),
+                optional_property_missing: true,
+                optional_property_error_name: Some(error_name.to_owned()),
+                get_all_key_present,
+            });
         }
         return Err(CapabilityQueryError::new(error_name));
     }
-    let Some(value) = value else {
-        return Ok((Vec::new(), true));
-    };
-    if value.value_signature().to_string() != "as" {
-        return Err(CapabilityQueryError::new(
+    match get_all_key_present {
+        Some(false) => Ok(OptionalSecondaryChannels {
+            channels: Vec::new(),
+            optional_property_missing: true,
+            optional_property_error_name: None,
+            get_all_key_present,
+        }),
+        _ => Err(CapabilityQueryError::new(
             "invalid_SupportedSecondaryChannels",
-        ));
+        )),
     }
-    let owned = value
-        .try_clone()
-        .map_err(|_| CapabilityQueryError::new("invalid_SupportedSecondaryChannels"))?;
-    let entries = Vec::<String>::try_from(owned)
-        .map_err(|_| CapabilityQueryError::new("invalid_SupportedSecondaryChannels"))?;
-    let channels = entries
-        .into_iter()
-        .filter(|entry| !entry.trim().is_empty())
-        .collect();
-    Ok((channels, false))
 }
 
 /// Byte usage for a candidate advertisement.
@@ -880,8 +1154,13 @@ pub async fn query_capability_profile<B: AdvertisementBackend>(backend: &B) -> C
                 max_scn_rsp_len_sufficient = max_scn_rsp_len_sufficient,
                 supported_secondary_channels_present = supported_secondary_channels_present,
                 optional_property_missing = profile.capabilities.optional_property_missing,
+                optional_property_error_name = ?profile.capabilities.optional_property_error_name,
+                optional_property_get_all_key_present =
+                    ?profile.capabilities.optional_property_get_all_key_present,
                 bluetoothd_pid = ?evidence.bluetoothd_pid,
                 bluetoothd_version = ?evidence.bluetoothd_version,
+                bluetoothd_candidate = ?evidence.bluetoothd_candidate,
+                version_unavailable_reason = ?evidence.version_unavailable_reason,
                 experimental_mode = evidence.experimental_mode,
                 experimental_mode_enabled = profile.experimental_mode_enabled,
                 installed_xml_files_present = evidence.installed_xml_files_present,
@@ -892,12 +1171,28 @@ pub async fn query_capability_profile<B: AdvertisementBackend>(backend: &B) -> C
                 scan_response_available = profile.scan_response_available,
                 "Queried BlueZ advertising capabilities"
             );
+            let optional_error_name = profile
+                .capabilities
+                .optional_property_error_name
+                .as_deref()
+                .unwrap_or("none");
             if profile.capabilities.optional_property_missing {
                 warn!(
                     event = "advertisement.optional_property",
                     property = SUPPORTED_SECONDARY_CHANNELS_PROPERTY,
+                    error_name = optional_error_name,
+                    get_all_key_present = ?profile.capabilities.optional_property_get_all_key_present,
                     reason = "missing_or_unknown_property",
                     "Optional BlueZ advertising capability property unavailable; using an empty list"
+                );
+            } else {
+                info!(
+                    event = "advertisement.optional_property",
+                    property = SUPPORTED_SECONDARY_CHANNELS_PROPERTY,
+                    error_name = optional_error_name,
+                    get_all_key_present = ?profile.capabilities.optional_property_get_all_key_present,
+                    channel_count = profile.capabilities.supported_secondary_channels.len(),
+                    "Optional BlueZ advertising capability property read succeeded"
                 );
             }
             profile
@@ -922,6 +1217,8 @@ pub async fn query_capability_profile<B: AdvertisementBackend>(backend: &B) -> C
                 runtime_evidence_status = runtime_evidence_status,
                 bluetoothd_pid = ?evidence.bluetoothd_pid,
                 bluetoothd_version = ?evidence.bluetoothd_version,
+                bluetoothd_candidate = ?evidence.bluetoothd_candidate,
+                version_unavailable_reason = ?evidence.version_unavailable_reason,
                 experimental_mode = evidence.experimental_mode,
                 experimental_mode_enabled = false,
                 installed_xml_files_present = evidence.installed_xml_files_present,
@@ -1456,36 +1753,47 @@ impl AdvertisementBackend for BlueZAdvertisementBackend {
 
         let runtime_evidence = probe_runtime_bluez_evidence(&connection).await;
 
-        let capabilities: HashMap<String, zbus::zvariant::OwnedValue> = proxy
-            .get_property("SupportedCapabilities")
-            .await
-            .map_err(|error| {
-                capability_error_from_zbus(&error).with_runtime_evidence(runtime_evidence.clone())
-            })?;
+        let capabilities: HashMap<String, zbus::zvariant::OwnedValue> = tokio::time::timeout(
+            BLUETOOTHD_PROBE_TIMEOUT,
+            proxy.get_property("SupportedCapabilities"),
+        )
+        .await
+        .map_err(|_| {
+            CapabilityQueryError::new(CAPABILITY_PROBE_TIMEOUT_ERROR)
+                .with_runtime_evidence(runtime_evidence.clone())
+        })?
+        .map_err(|error| {
+            capability_error_from_zbus(&error).with_runtime_evidence(runtime_evidence.clone())
+        })?;
         let (max_adv_len, max_scn_rsp_len) = parse_required_capabilities(&capabilities)
             .map_err(|error| error.with_runtime_evidence(runtime_evidence.clone()))?;
-        let (secondary_value, secondary_error_name) = match proxy
-            .get_property::<zbus::zvariant::OwnedValue>(SUPPORTED_SECONDARY_CHANNELS_PROPERTY)
-            .await
+        let (secondary_value, secondary_error_name) = match tokio::time::timeout(
+            BLUETOOTHD_PROBE_TIMEOUT,
+            proxy.get_property::<zbus::zvariant::OwnedValue>(SUPPORTED_SECONDARY_CHANNELS_PROPERTY),
+        )
+        .await
         {
-            Ok(value) => (Some(value), None),
-            Err(error) => (
-                None,
-                Some(zbus_error_name(&error).unwrap_or_else(|| "probe_failed".to_owned())),
-            ),
+            Ok(Ok(value)) => (Some(value), None),
+            Ok(Err(error)) => (None, Some(capability_error_name(&error))),
+            Err(_) => (None, Some(CAPABILITY_PROBE_TIMEOUT_ERROR.to_owned())),
         };
-        let (supported_secondary_channels, optional_property_missing) =
-            parse_supported_secondary_channels(
-                secondary_value.as_ref(),
-                secondary_error_name.as_deref(),
-            )
-            .map_err(|error| error.with_runtime_evidence(runtime_evidence.clone()))?;
+        let (get_all_properties, get_all_error_name) =
+            probe_advertising_manager_properties(&connection, &self.adapter_path).await;
+        let optional_secondary_channels = parse_supported_secondary_channels(
+            secondary_value.as_ref(),
+            secondary_error_name.as_deref(),
+            get_all_properties.as_ref(),
+            get_all_error_name.as_deref(),
+        )
+        .map_err(|error| error.with_runtime_evidence(runtime_evidence.clone()))?;
 
         Ok(SupportedCapabilities {
             max_adv_len,
             max_scn_rsp_len,
-            supported_secondary_channels,
-            optional_property_missing,
+            supported_secondary_channels: optional_secondary_channels.channels,
+            optional_property_missing: optional_secondary_channels.optional_property_missing,
+            optional_property_error_name: optional_secondary_channels.optional_property_error_name,
+            optional_property_get_all_key_present: optional_secondary_channels.get_all_key_present,
             runtime_evidence,
         })
     }
@@ -1668,19 +1976,101 @@ fn xml_attribute<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
 async fn probe_runtime_bluez_evidence(connection: &zbus::Connection) -> RuntimeBlueZEvidence {
     let installed_xml_files_present = installed_xml_files_present().await;
     let bluetoothd_pid = probe_bluetoothd_pid(connection).await;
-    let (version_output, cmdline) = match bluetoothd_pid {
+    let (proc_exe_target, cmdline) = match bluetoothd_pid {
         Some(pid) => (
-            probe_bluetoothd_version_output(pid).await,
+            tokio::fs::read_link(format!("/proc/{pid}/exe")).await.ok(),
             tokio::fs::read(format!("/proc/{pid}/cmdline")).await.ok(),
         ),
         None => (None, None),
     };
-    runtime_bluez_evidence(
+    let path_env = std::env::var_os("PATH");
+    let candidates = bluetoothd_version_candidates(
         bluetoothd_pid,
-        version_output.as_deref(),
+        proc_exe_target.as_deref(),
+        cmdline.as_deref(),
+        path_env.as_deref(),
+    );
+    #[cfg(test)]
+    let candidates = filter_known_bluetoothd_paths_for_test(candidates);
+    // [FR-042][NFR-011] System-bus org.bluez candidates must be root-owned.
+    let probe = probe_bluetoothd_version_from_candidates_for_owner(
+        &candidates,
+        BLUETOOTHD_PROBE_TIMEOUT,
+        Some(0),
+    )
+    .await;
+    log_bluetoothd_version_probe(bluetoothd_pid, &probe);
+    let mut evidence = runtime_bluez_evidence(
+        bluetoothd_pid,
+        probe.version.as_deref(),
         cmdline.as_deref(),
         installed_xml_files_present,
-    )
+    );
+    evidence.bluetoothd_candidate = probe.candidate_stage.map(|stage| stage.as_str().to_owned());
+    evidence.version_unavailable_reason = probe.version_unavailable_reason;
+    evidence
+}
+
+#[cfg(test)]
+fn filter_known_bluetoothd_paths_for_test(
+    mut candidates: Vec<BluetoothdVersionCandidate>,
+) -> Vec<BluetoothdVersionCandidate> {
+    if std::env::var_os("SEUIL_TEST_DISABLE_KNOWN_BLUETOOTHD_PATHS").is_some() {
+        candidates.retain(|candidate| candidate.stage != BluetoothdCandidateStage::KnownPath);
+    }
+    candidates
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // Test seam for exercising the version-probe log under CapturedLogs.
+pub(crate) fn log_bluetoothd_version_probe_for_test(
+    bluetoothd_pid: Option<u32>,
+    probe: &BluetoothdVersionProbe,
+) {
+    log_bluetoothd_version_probe(bluetoothd_pid, probe);
+}
+
+fn log_bluetoothd_version_probe(bluetoothd_pid: Option<u32>, probe: &BluetoothdVersionProbe) {
+    let pid_lookup = if bluetoothd_pid.is_some() {
+        "resolved"
+    } else {
+        "failed"
+    };
+    if let (Some(version), Some(stage)) = (probe.version.as_deref(), probe.candidate_stage) {
+        info!(
+            event = "advertisement.version_probe",
+            bluetoothd_pid = ?bluetoothd_pid,
+            pid_lookup = pid_lookup,
+            candidate_stage = stage.as_str(),
+            parse_outcome = "parsed",
+            bluetoothd_version = %version,
+            "Probed bluetoothd version from accessible candidate"
+        );
+        return;
+    }
+    let reason = probe
+        .version_unavailable_reason
+        .as_deref()
+        .unwrap_or("all_candidates_failed");
+    let attempted_stages = if probe.attempted_stages.is_empty() {
+        "none".to_owned()
+    } else {
+        probe
+            .attempted_stages
+            .iter()
+            .map(|stage| stage.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    warn!(
+        event = "advertisement.version_probe",
+        bluetoothd_pid = ?bluetoothd_pid,
+        pid_lookup = pid_lookup,
+        reason = %reason,
+        attempted_stages = %attempted_stages,
+        parse_outcome = "unavailable",
+        "bluetoothd version unavailable after probing every candidate"
+    );
 }
 
 async fn probe_bluetoothd_pid(connection: &zbus::Connection) -> Option<u32> {
@@ -1693,7 +2083,7 @@ async fn probe_bluetoothd_pid(connection: &zbus::Connection) -> Option<u32> {
     .await
     .ok()?;
     let reply = tokio::time::timeout(
-        Duration::from_secs(2),
+        BLUETOOTHD_PROBE_TIMEOUT,
         proxy.call_method("GetConnectionUnixProcessID", &("org.bluez",)),
     )
     .await
@@ -1702,29 +2092,41 @@ async fn probe_bluetoothd_pid(connection: &zbus::Connection) -> Option<u32> {
     reply.body().deserialize::<u32>().ok()
 }
 
-async fn probe_bluetoothd_version_output(pid: u32) -> Option<String> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new(format!("/proc/{pid}/exe"))
-            .arg("--version")
-            .kill_on_drop(true)
-            .output(),
+async fn probe_advertising_manager_properties(
+    connection: &zbus::Connection,
+    adapter_path: &str,
+) -> (
+    Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+    Option<String>,
+) {
+    let proxy = match zbus::Proxy::new(
+        connection,
+        "org.bluez",
+        adapter_path,
+        "org.freedesktop.DBus.Properties",
     )
     .await
-    .ok()?
-    .ok()?;
-    if !output.status.success() {
-        return None;
+    {
+        Ok(proxy) => proxy,
+        Err(error) => return (None, Some(capability_error_name(&error))),
+    };
+    let reply = match tokio::time::timeout(
+        BLUETOOTHD_PROBE_TIMEOUT,
+        proxy.call_method("GetAll", &(LE_ADVERTISING_MANAGER_INTERFACE,)),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error)) => return (None, Some(capability_error_name(&error))),
+        Err(_) => return (None, None),
+    };
+    match reply
+        .body()
+        .deserialize::<HashMap<String, zbus::zvariant::OwnedValue>>()
+    {
+        Ok(properties) => (Some(properties), None),
+        Err(_) => (None, None),
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !stdout.trim().is_empty() {
-        return Some(stdout);
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !stderr.trim().is_empty() {
-        return Some(stderr);
-    }
-    None
 }
 
 fn bluer_error_name(error: &bluer::Error) -> Option<String> {
@@ -1764,6 +2166,10 @@ fn registration_error_from_zbus(error: &zbus::Error) -> RegistrationError {
     }
 }
 
+fn capability_error_name(error: &zbus::Error) -> String {
+    zbus_error_name(error).unwrap_or_else(|| "probe_failed".to_owned())
+}
+
 fn capability_error_from_zbus(error: &zbus::Error) -> CapabilityQueryError {
-    CapabilityQueryError::new(zbus_error_name(error).unwrap_or_else(|| "probe_failed".to_owned()))
+    CapabilityQueryError::new(capability_error_name(error))
 }

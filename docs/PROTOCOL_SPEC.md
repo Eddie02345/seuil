@@ -453,26 +453,53 @@ on the adapter object (`/org/bluez/hciN`). The query requires
 `SupportedCapabilities` (`MaxAdvLen`, `MaxScnRspLen`): it fails when
 `SupportedCapabilities` is absent, unreadable, or lacks `MaxAdvLen` or
 `MaxScnRspLen` because the field is missing, the entry is empty, or the value
-has the wrong type. The query reads optional `SupportedSecondaryChannels`; a
-missing or `org.freedesktop.DBus.Error.UnknownProperty` property is treated as
-an empty list, logged without payload, account, or credential data, keeps the
-capability query successful, and scan response support is evaluated
-independently.
+has the wrong type. Presence of optional `SupportedSecondaryChannels` is
+resolved with `GetAll` on `org.bluez.LEAdvertisingManager1`. A successful
+`SupportedSecondaryChannels` property read returns its value even when `GetAll`
+omits the key. `org.freedesktop.DBus.Error.UnknownProperty` or
+`org.freedesktop.DBus.Error.InvalidArgs` on that property read is treated as
+absent only when `GetAll` lacks the key, logged as the redacted
+optional-property notice without payload, account, or credential data, becomes
+an empty list, keeps the capability query successful, and scan response support
+is evaluated independently. The query fails with the error name only when that
+property read returned `UnknownProperty` or `InvalidArgs` and `GetAll` contains
+the key, when that read returned another error name, when `GetAll` fails with a
+named error, or when a separate property read on another property fails with
+its error name. D-Bus error message text is never parsed to infer presence.
 
 Experimental `ScanResponseManufacturerData` and `SecondaryChannel` support is
 confirmed by a predicate using the running bluetoothd version, BlueZ
-experimental mode, and BlueZ-reported adapter capabilities: the running
-bluetoothd version is at or above 5.83 (from the PID of the `org.bluez` bus
-name via `org.freedesktop.DBus.GetConnectionUnixProcessID` on
-`/org/freedesktop/DBus`); BlueZ experimental mode is enabled (determined from
-that process's `-E` or `--experimental` arguments); and BlueZ-reported adapter
-capabilities show the carrier, `SupportedCapabilities.MaxScnRspLen >= 30` for
-scan response and non-empty `SupportedSecondaryChannels` for extended
-advertising. BlueZ exposes no server-side D-Bus property that confirms
-client-side `ScanResponseManufacturerData` or `SecondaryChannel` support.
-Missing installed `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml`
-and `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files
-are inconclusive evidence, not proof that the properties are absent. BlueZ 5.83
+experimental mode, and BlueZ-reported adapter capabilities. The running
+bluetoothd PID comes from
+`org.freedesktop.DBus.GetConnectionUnixProcessID` on `/org/freedesktop/DBus`
+for the `org.bluez` bus name. The advertiser probes candidate executables in
+order: the `/proc/<pid>/exe` readlink target, an absolute
+`/proc/<pid>/cmdline` argv[0], the known bluetoothd paths
+(`/usr/libexec/bluetooth/bluetoothd`, `/usr/lib/bluetooth/bluetoothd`,
+`/usr/sbin/bluetoothd`), then the directories in the process environment
+`PATH` in order. A PID lookup failure skips both `/proc/<pid>` candidates,
+continues with the known paths and `PATH`, and also leaves BlueZ experimental
+mode unconfirmed, because experimental mode is determined from that bluetoothd
+process's `-E` or `--experimental` arguments and a config file value alone is
+not runtime confirmation; experimental carriers stay unconfirmed and the base
+fallback applies even when a known-path or `PATH` candidate yields a version at
+or above 5.83. Each candidate runs `--version`; candidates that are
+inaccessible, fail, time out, or yield unparseable output are skipped. The
+first candidate whose stdout yields a parseable numeric major and minor version
+is used, compared numerically (so 5.100 is greater than 5.83), and must be at
+or above 5.83. Only after every candidate fails does the advertiser log a
+redacted version-unavailable reason and treat the running bluetoothd version
+as unknown, keeping experimental carriers unconfirmed. BlueZ experimental mode
+is enabled only when confirmed from that process's `-E` or `--experimental`
+arguments and remains unconfirmed after a PID lookup failure; BlueZ-reported
+adapter capabilities show the carrier, `SupportedCapabilities.MaxScnRspLen >= 30`
+for scan response and
+non-empty `SupportedSecondaryChannels` for extended advertising. BlueZ exposes
+no server-side D-Bus property that confirms client-side
+`ScanResponseManufacturerData` or `SecondaryChannel` support. Missing installed
+`/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and
+`/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files are
+inconclusive evidence, not proof that the properties are absent. BlueZ 5.83
 behavior of the experimental `ScanResponseManufacturerData` and
 `SecondaryChannel` properties remains `[NEEDS VALIDATION]` from external BlueZ
 LEAdvertisement D-Bus interface documentation. The support-confirmation
@@ -492,15 +519,20 @@ payload whose data exceeds the legacy budget.
 `daemon/src/ble/mod.rs:1515-1521` records that the current BlueZ D-Bus
 advertisement path has no scan-response field. Extended advertising is available
 when the 33-byte extended packet fits within `MaxAdvLen`,
-`SupportedSecondaryChannels` is non-empty, the running bluetoothd version is at
-or above 5.83, and experimental mode is enabled. Scan response is available
-when `MaxScnRspLen` is at least 30 bytes, the running bluetoothd version is at
-or above 5.83, and experimental mode is enabled. The carrier order is:
+`SupportedSecondaryChannels` is non-empty, the running bluetoothd version,
+parsed as numeric major and minor components from `--version` stdout and
+compared numerically, is at or above 5.83, and experimental mode is enabled.
+Scan response is available when `MaxScnRspLen` is at least 30 bytes, the
+running bluetoothd version, parsed as numeric major and minor components from
+`--version` stdout and compared numerically, is at or above 5.83, and
+experimental mode is enabled. The carrier order is:
 
 1. Extended advertising carrying the full 26-byte MCF payload when the extended
    packet (3-byte Flags AD plus 4-byte manufacturer AD header plus 26-byte
    payload, 33 bytes total) fits within `MaxAdvLen`, `SupportedSecondaryChannels`
-   is non-empty, the running bluetoothd version is at or above 5.83, and BlueZ
+   is non-empty, the running bluetoothd version, parsed as numeric major and
+   minor components from `--version` stdout and compared numerically, is at or
+   above 5.83, and BlueZ
    experimental mode is enabled, registered through a custom
    `org.bluez.LEAdvertisement1` object with the experimental `SecondaryChannel`
    property chosen from `SupportedSecondaryChannels`.
@@ -508,8 +540,9 @@ or above 5.83, and experimental mode is enabled. The carrier order is:
    payload, 29 bytes total) with the full 26-byte MCF payload placed in a BlueZ
    scan response when extended advertising is unavailable and scan response is
    confirmed (`SupportedCapabilities.MaxScnRspLen >= 30`, the running
-   bluetoothd version is at or above 5.83, and BlueZ experimental mode is
-   enabled). The scan
+   bluetoothd version, parsed as numeric major and minor components from
+   `--version` stdout and compared numerically, is at or above 5.83, and BlueZ
+   experimental mode is enabled). The scan
    response omits Flags AD and its 30-byte manufacturer AD entry (26-byte
    payload plus 4-byte header) stays within 31 bytes. The repository note at
    `daemon/src/ble/mod.rs:1515-1521` records that BlueZ's D-Bus advertisement
@@ -530,17 +563,33 @@ or above 5.83, and experimental mode is enabled. The carrier order is:
    fallback.
 
 If the capability query fails, including absent or unreadable
-`SupportedCapabilities` or a missing, empty, or wrong-type `MaxAdvLen` or
-`MaxScnRspLen`, the advertiser treats extended advertising and scan response as
-unavailable for both carriers, selects the 22-byte base-payload fallback within
-legacy limits, and emits a warning. A missing or `UnknownProperty`
-`SupportedSecondaryChannels` does not fail the capability query: it becomes an
-empty list with a redacted log, leaves only extended advertising unconfirmed
-(carrier-scoped missing-input handling), and scan response is evaluated
-independently. The 22-byte base fallback applies only when no confirmed carrier
-can carry the full 26-byte payload, for example when extended advertising is
-confirmed but `MaxAdvLen` is below 33 bytes and scan response is unsupported or
-unconfirmed. `[INFERRED]`
+`SupportedCapabilities`, a missing, empty, or wrong-type `MaxAdvLen` or
+`MaxScnRspLen`, a `SupportedSecondaryChannels` read returning `UnknownProperty`
+or `InvalidArgs` while `GetAll` contains the key, another property read error
+name, an unrelated named `GetAll` failure, or a separate property read on
+another property failing with `org.freedesktop.DBus.Error.Failed`, the
+advertiser treats extended advertising and scan response as unavailable for
+both carriers, selects the 22-byte base-payload fallback within legacy limits,
+and emits a warning. A missing or `UnknownProperty`/`InvalidArgs`
+`SupportedSecondaryChannels` while `GetAll` lacks the key does not fail the
+capability query: it becomes an empty list with a redacted optional-property
+notice, leaves only extended advertising unconfirmed (carrier-scoped
+missing-input handling), and scan response is evaluated independently. A
+successful `SupportedSecondaryChannels` read returns its value even when
+`GetAll` omits the key. D-Bus error message text is never parsed. The 22-byte
+base fallback applies only when no confirmed carrier can carry the full 26-byte
+payload, for example when extended advertising is confirmed but `MaxAdvLen` is
+below 33 bytes and scan response is unsupported or unconfirmed. After a
+bluetoothd PID lookup failure, the advertiser skips the `/proc/<pid>`
+candidates, continues known-path and `PATH` probing for the version, and treats
+experimental mode as unconfirmed because a config file value alone is not
+runtime confirmation; experimental carriers stay unconfirmed and the base
+fallback applies even when a known-path or `PATH` candidate yields a version at
+or above 5.83. When every executable candidate is inaccessible, or every
+candidate's `--version` fails, times out, or yields unparseable output, the
+version stays unknown with a redacted version-unavailable reason logged only
+after every candidate fails, and experimental carriers stay unconfirmed.
+`[INFERRED]`
 
 Setup and doctor guidance to enable BlueZ experimental mode for the extended
 and scan-response carriers while keeping the base fallback valid is deferred to
@@ -559,7 +608,7 @@ candidate without experimental properties. Capability rejection is
 a registration carrying experimental `ScanResponseManufacturerData` or
 `SecondaryChannel`, or insufficient adapter capability (`MaxAdvLen` extended
 packet fit of 33 bytes, `MaxScnRspLen >= 30`, `SupportedSecondaryChannels`, or
-bluetoothd version below 5.83 / experimental mode off). `org.bluez.Error.Failed`
+bluetoothd version below 5.83 / unknown / experimental mode off). `org.bluez.Error.Failed`
 and other unrecognized errors map to `unknown`. Payload-size and capability
 rejections do not enter a backoff retry loop; the advertiser advances to the
 next untried carrier in the order above, ending at the 22-byte base-payload
@@ -577,21 +626,30 @@ oversize legacy payload. `[INFERRED]`
 Fallback warnings name the base-payload fallback and its reason: scan response
 unsupported, support unconfirmed, capability query failure, or registration
 rejected after carrier-order advancement reaches the base-payload fallback. The
-missing optional `SupportedSecondaryChannels` notice is logged without payload,
-account, or credential data. Warning and registration-error records may include
-carrier, byte budget, and rejection class and exclude account credentials,
-tokens, certificates, and raw payload bytes. `[INFERRED]`
+optional-property notice logs the property name, D-Bus error name, and `GetAll`
+key-presence result without payload, account, or credential data. The
+version-unavailable notice logs the redacted reason, candidate stage, PID
+lookup outcome, and parse outcome only after every bluetoothd candidate fails,
+without payload, account, or credential data. Warning and registration-error
+records may include carrier, byte budget, and rejection class and exclude
+account credentials, tokens, certificates, and raw payload bytes. `[INFERRED]`
 
 The strategy operates on BlueZ 5.83 or newer adapter capability profiles,
-including BlueZ 5.88 QCA9377 profiles with a missing or `UnknownProperty`
-`SupportedSecondaryChannels`, experimental mode off, and adapters with neither
-extended advertising nor scan response support, and keeps a valid base
-advertisement within legacy limits in every profile. `[INFERRED]`
+including BlueZ 5.88 QCA9377 profiles with a missing or
+`UnknownProperty`/`InvalidArgs` `SupportedSecondaryChannels` absent from
+`GetAll`, successful optional reads whose values are kept even when `GetAll`
+omits the key, PID lookup failure (leaving experimental mode unconfirmed so
+experimental carriers stay unconfirmed even when a known-path or `PATH`
+candidate yields a version at or above 5.83), unresolvable or unparseable
+bluetoothd version, multi-digit-minor version output, experimental mode off, and adapters
+with neither extended advertising nor scan response support, and keeps a valid
+base advertisement within legacy limits in every profile. `[INFERRED]`
 
 The initial decision is recorded in
-`docs/decisions/007-ble-advertisement-budget.md`, and the follow-up fix is
-recorded in
-`docs/decisions/008-ble-advertisement-capability-fallback.md`; the
+`docs/decisions/007-ble-advertisement-budget.md`, the follow-up fix in
+`docs/decisions/008-ble-advertisement-capability-fallback.md`, and the
+accessible version-probe and `GetAll` optional-property decisions in
+`docs/decisions/009-ble-advertisement-capability-detection.md`; the
 specification is `specs/spec-ble-advertisement.md`.
 
 ---

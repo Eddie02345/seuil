@@ -30,27 +30,59 @@ phone <---------------------------> seuil <-------------------------------------
    (24 bytes of manufacturer payload with the Flags AD present). The query
    requires `SupportedCapabilities` (`MaxAdvLen`, `MaxScnRspLen`): a missing,
    empty, or wrong-type field fails the query for both carriers and selects the
-   base fallback. Optional `SupportedSecondaryChannels` is read separately; a
-   missing or `org.freedesktop.DBus.Error.UnknownProperty` read becomes an empty
-   list, logs a redacted notice naming only the property, keeps the query
-   successful, and leaves scan response evaluation independent. After a
-   successful query, an absent carrier-specific optional confirmation input such
-   as `SupportedSecondaryChannels` leaves only that carrier unconfirmed.
+   base fallback. Optional `SupportedSecondaryChannels` is read separately and
+   absence is resolved with `GetAll` on `org.bluez.LEAdvertisingManager1`. A
+   successful property read keeps its returned value even when `GetAll` omits
+   the key. `org.freedesktop.DBus.Error.UnknownProperty` or
+   `org.freedesktop.DBus.Error.InvalidArgs` on that read becomes an empty list
+   only when `GetAll` lacks the key; Seuil logs a redacted
+   `advertisement.optional_property` warning naming the property, the D-Bus
+   error name when present, and the `GetAll` key-presence result, keeps the
+   query successful, and evaluates scan response independently. The capability
+   query fails with the error name only when that read returned
+   `UnknownProperty` or `InvalidArgs` and `GetAll` contains the key, when that
+   read returned another error name, when `GetAll` fails with a named error, or
+   when a separate property read on another property fails with its error name.
+   Seuil never parses D-Bus error message text. After a successful query, an
+   absent carrier-specific optional confirmation input such as
+   `SupportedSecondaryChannels` leaves only that carrier unconfirmed.
 
    Extended advertising carries the full 26-byte payload with Flags AD in a
    33-byte packet (3-byte Flags AD, 4-byte manufacturer AD header, 26-byte
    payload) and is available only when that packet fits within `MaxAdvLen`
    (exactly 33 bytes accepted, 32 bytes unavailable), `SupportedSecondaryChannels`
-   is non-empty, the running bluetoothd version is at or above 5.83 (read from
-   the `org.bluez` bus-name PID), and BlueZ experimental mode is enabled
-   (`-E` or `--experimental` on the bluetoothd process). Scan response carries
-   the full 26-byte payload without Flags AD in a 30-byte manufacturer AD entry
-   within 31 bytes, and is available only when
+   is non-empty, the running bluetoothd version is at or above 5.83, and BlueZ
+   experimental mode is enabled (`-E` or `--experimental` on the bluetoothd
+   process). Scan response carries the full 26-byte payload without Flags AD in
+   a 30-byte manufacturer AD entry within 31 bytes, and is available only when
    `SupportedCapabilities.MaxScnRspLen >= 30`, the running bluetoothd version
-   is at or above 5.83, and BlueZ experimental mode is enabled. BlueZ exposes
-   no server-side D-Bus property that confirms client-side
-   `ScanResponseManufacturerData` or `SecondaryChannel` support, and Seuil
-   does not probe `org.bluez.LEAdvertisement1`. Missing
+   is at or above 5.83, and BlueZ experimental mode is enabled.
+
+   Seuil resolves the running bluetoothd version from the `org.bluez` bus-name
+   PID returned by `org.freedesktop.DBus.GetConnectionUnixProcessID` on
+   `/org/freedesktop/DBus`, then probes candidate executables with `--version`
+   in order: the `/proc/<pid>/exe` readlink target, an absolute
+   `/proc/<pid>/cmdline` argv[0], the known paths
+   `/usr/libexec/bluetooth/bluetoothd`, `/usr/lib/bluetooth/bluetoothd`, and
+   `/usr/sbin/bluetoothd`, then the directories in the process environment
+   `PATH`. It parses numeric major and minor components from `--version` stdout
+   and compares them numerically against 5.83. Candidates that are
+   inaccessible, fail, time out, or yield unparseable output are skipped, and
+   the first candidate with a parseable version wins. Only after every
+   candidate fails does Seuil log a redacted `advertisement.version_probe`
+   warning with the reason, PID lookup outcome, attempted candidate stages, and
+   parse outcome, and treats the version as unknown so experimental carriers
+   stay unconfirmed. When the PID lookup fails, Seuil skips both `/proc/<pid>`
+   candidates, continues with the known-path and `PATH` candidates, and leaves
+   BlueZ experimental mode unconfirmed because a config file value alone is not
+   runtime confirmation; experimental carriers stay unconfirmed and the base
+   fallback applies even when a known-path or `PATH` candidate yields a version
+   at or above 5.83.
+
+   BlueZ exposes no server-side D-Bus property that confirms client-side
+   `ScanResponseManufacturerData` or `SecondaryChannel` support, Seuil does not
+   probe `org.bluez.LEAdvertisement1`, and BlueZ 5.83 behavior of those
+   experimental properties remains unverified. Missing
    `/usr/share/dbus-1/interfaces/org.bluez.LEAdvertisement1.xml` and
    `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files
    are inconclusive evidence, not proof the properties are absent.
@@ -59,11 +91,21 @@ phone <---------------------------> seuil <-------------------------------------
    then the 22-byte base payload within legacy limits (29 bytes total) with a
    base-payload fallback warning. The base fallback is reached when scan
    response is unsupported, support is unconfirmed (including BlueZ
-   experimental mode off), the capability query fails, or registration is
-   rejected after carrier-order advancement. It applies only when no confirmed
-   carrier can carry the full 26-byte payload, and the 22-byte base payload
-   remains valid without experimental mode. Logs record the carrier, budget,
-   and reason only, with no payload bytes, account data, or credentials. The
+   experimental mode off or unknown bluetoothd version), the capability query
+   fails, or registration is rejected after carrier-order advancement. It
+   applies only when no confirmed carrier can carry the full 26-byte payload,
+   and the 22-byte base payload remains valid without experimental mode. Logs
+   use the `advertisement.capability`, `advertisement.optional_property`,
+   `advertisement.version_probe`, `advertisement.carrier.selected`,
+   `advertisement.fallback`, and `advertisement.registration` records. Fields
+   include `query_succeeded`, `error_name`, `max_adv_len`, `max_scn_rsp_len`,
+   `optional_property_missing`, `optional_property_error_name`,
+   `optional_property_get_all_key_present`, `property`, `get_all_key_present`,
+   `bluetoothd_pid`, `bluetoothd_version`, `bluetoothd_candidate`,
+   `candidate_stage`, `version_unavailable_reason`, `reason`, `pid_lookup`,
+   `parse_outcome`, `attempted_stages`, `experimental_mode`, `carrier`,
+   `full_payload`, `payload_bytes`, `required_bytes`, `limit_bytes`, and
+   `budget`. Records carry no payload bytes, account data, or credentials. The
    byte budgets and carrier order are in
    [`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md) section 2.12.
 2. **Channel.** The phone's `mcfds` app opens an LE Credit-Based CoC on that
@@ -361,7 +403,9 @@ AES-256-GCM encrypted with a local key.
 | SDP warning at startup | `sdptool` is missing; optional, the daemon continues. Install `bluez-deprecated-tools` on Arch, `bluez` on Debian/Ubuntu, or `bluez-deprecated` on Fedora to restore the check |
 | `could not read the address of hci0` | Pass the adapter MAC: `seuil setup --bt-address XX:XX:XX:XX:XX:XX` |
 | `userKeyDecrypt fail` on the phone | Re-enroll: `seuil setup --reauth` (the account key no longer matches) |
-| `base-payload fallback` warning in daemon log | The full 26-byte MCF payload with the connected Buds type-3 record could not be carried, so Seuil registered the 22-byte base payload within legacy limits. The fallback is reached when scan response is unsupported, support is unconfirmed (BlueZ older than 5.83, BlueZ experimental mode off, or a missing adapter capability), the capability query fails (for example missing, empty, or wrong-type `SupportedCapabilities`), or registration is rejected after carrier-order advancement reaches the base-payload fallback. The 22-byte base payload remains valid without experimental mode, and the type-1 PSM record is still advertised. Check BlueZ is 5.83 or newer, enable BlueZ experimental mode (`-E` or `--experimental`) for the extended and scan-response carriers, and review the capability warning in the log |
+| `base-payload fallback` warning in daemon log | The full 26-byte MCF payload with the connected Buds type-3 record could not be carried, so Seuil registered the 22-byte base payload within legacy limits. The fallback is reached when scan response is unsupported, support is unconfirmed (running bluetoothd version unknown or below 5.83, BlueZ experimental mode off or unconfirmed because the `org.bluez` PID lookup failed, or a missing adapter capability), the capability query fails (for example missing, empty, or wrong-type `SupportedCapabilities`, a present-key optional-property error, another property read error name, or a named `GetAll` failure), or registration is rejected after carrier-order advancement reaches the base-payload fallback. The 22-byte base payload remains valid without experimental mode, and the type-1 PSM record is still advertised. Check BlueZ is 5.83 or newer, enable BlueZ experimental mode (`-E` or `--experimental`) for the extended and scan-response carriers, and review `advertisement.capability`, `advertisement.optional_property`, `advertisement.version_probe`, and `advertisement.fallback` in the log |
+| `advertisement.version_probe` warning or `bluetoothd_version` is `None` | Seuil could not resolve a parseable numeric bluetoothd version from any accessible candidate: `/proc/<pid>/exe`, absolute `/proc/<pid>/cmdline`, the known bluetoothd paths, or `PATH`. An unprivileged process may get Permission denied on `/proc/<pid>/exe --version`; Seuil skips that candidate and continues, and logs the redacted reason, PID lookup outcome, attempted candidate stages, and parse outcome only after every candidate fails. Check `/usr/libexec/bluetooth/bluetoothd --version` or `bluetoothd --version` reports 5.83 or newer and that the `org.bluez` PID lookup succeeds. A PID lookup failure also leaves experimental mode unconfirmed, so experimental carriers stay unconfirmed and the base fallback applies even when a known-path or `PATH` candidate yields 5.83 or newer |
+| `advertisement.optional_property` warning or `SupportedSecondaryChannels` read fails | Optional `SupportedSecondaryChannels` was treated as absent because the direct read returned `org.freedesktop.DBus.Error.UnknownProperty` or `org.freedesktop.DBus.Error.InvalidArgs` and `GetAll` on `org.bluez.LEAdvertisingManager1` lacked the key. Seuil logs the redacted notice with property name, D-Bus error name, and `GetAll` key-presence result, uses an empty list, keeps the capability query successful, and evaluates scan response independently. If `GetAll` contains the key, the read returns another error name, `GetAll` fails with a named error, or another property read fails, the capability query fails with that error name and the base fallback applies. Seuil never parses D-Bus error message text |
 | `Ctx={lost}` in phone logs | The advertisement type-1/type-3 records are malformed or the phone has not scanned yet; confirm the daemon registered the full 26-byte payload. If the log shows the base-payload fallback warning, the 22-byte base payload was registered because no confirmed carrier could carry the full payload, so the phone has no type-3 Buds record |
 | `os error 107` / `104` on the CoC | The phone closed the app-side socket; check the phone's `mcfds` logcat, then the keepalive and reconnect ticks in the daemon log |
 | `CONTINUITY_MSG_SPP NOT found on phone` | The phone is not exposing the Continuity SPP service yet; see the phone checklist below |
