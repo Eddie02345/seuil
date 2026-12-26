@@ -49,7 +49,7 @@ use ble::advertisement::{
     FallbackReason, LE_ADVERTISING_MANAGER_INTERFACE, LEGACY_ADV_MAX_LEN,
     LEGACY_MANUFACTURER_PAYLOAD_MAX_LEN, MANUFACTURER_AD_HEADER_LEN, OptionalSecondaryChannels,
     PowerEvent, RegistrationError, RejectionClass, RuntimeBlueZEvidence,
-    SCAN_RESPONSE_FULL_ENTRY_LEN, SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY, SCAN_RESPONSE_MAX_LEN,
+    SCAN_RESPONSE_SPLIT_ENTRY_LEN, SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY, SCAN_RESPONSE_MAX_LEN,
     SECONDARY_CHANNEL_PROPERTY, SupervisorAction, SupportedCapabilities, advertiser_loop,
     advertiser_task, advertising_manager_path, bluetoothd_version_candidates, carrier_order,
     classify_registration_error, confirm_experimental_property, experimental_flag_in_cmdline,
@@ -301,15 +301,15 @@ fn extended_and_scan_profile() -> CapabilityProfile {
 }
 
 fn extended_only_profile() -> CapabilityProfile {
-    CapabilityProfile::from_capabilities(confirmed_capabilities(60, 29, &["2M"]))
+    CapabilityProfile::from_capabilities(confirmed_capabilities(60, 7, &["2M"]))
 }
 
 fn scan_only_profile() -> CapabilityProfile {
-    CapabilityProfile::from_capabilities(confirmed_capabilities(31, 30, &[]))
+    CapabilityProfile::from_capabilities(confirmed_capabilities(31, 8, &[]))
 }
 
 fn neither_profile() -> CapabilityProfile {
-    CapabilityProfile::from_capabilities(confirmed_capabilities(31, 29, &[]))
+    CapabilityProfile::from_capabilities(confirmed_capabilities(31, 7, &[]))
 }
 
 fn owned(value: Value<'static>) -> OwnedValue {
@@ -867,13 +867,13 @@ fn legacy_budget_accepts_exact_boundary_and_rejects_oversize() {
 
 /// [SCN-006 | SCN-007 | SCN-008 | spec-ble-advertisement | FR-042 | UR-013 |
 /// BR-009 | BT-003]
-/// Scan response budgets: Flags AD is omitted; 26-byte payload yields a
-/// 30-byte entry; 31-byte entry (27-byte payload) accepted; 32-byte entry
-/// (28-byte payload) rejected.
+/// Generic manufacturer AD-entry sizing: the 4-byte manufacturer header is
+/// included, while the Flags AD is omitted. A 26-byte value requires 30 bytes;
+/// the actual split-envelope scan-response suffix requires only 8 bytes.
 #[test]
-fn scan_response_budget_omits_flags_and_checks_31_byte_entry() {
+fn scan_response_entry_length_includes_manufacturer_header() {
     assert_eq!(scan_response_entry_len(26), 30);
-    assert_eq!(SCAN_RESPONSE_FULL_ENTRY_LEN, 30);
+    assert_eq!(SCAN_RESPONSE_SPLIT_ENTRY_LEN, 8);
     assert_eq!(scan_response_entry_len(26), 26 + MANUFACTURER_AD_HEADER_LEN);
     assert_eq!(
         scan_response_entry_len(26),
@@ -1001,16 +1001,16 @@ fn capability_profile_derivation_boundaries_and_predicates() {
     );
 
     let scn_len_boundary =
-        CapabilityProfile::from_capabilities(confirmed_capabilities(31, 30, &[]));
+        CapabilityProfile::from_capabilities(confirmed_capabilities(31, 8, &[]));
     assert!(scn_len_boundary.scan_response_available);
     let scn_len_too_small =
-        CapabilityProfile::from_capabilities(confirmed_capabilities(31, 29, &[]));
+        CapabilityProfile::from_capabilities(confirmed_capabilities(31, 7, &[]));
     assert!(
         !scn_len_too_small.scan_response_available,
-        "MaxScnRspLen below 30 disables scan response"
+        "MaxScnRspLen below 8 disables scan response"
     );
     let extended_with_small_scan =
-        CapabilityProfile::from_capabilities(confirmed_capabilities(60, 29, &["2M"]));
+        CapabilityProfile::from_capabilities(confirmed_capabilities(60, 7, &["2M"]));
     assert!(extended_with_small_scan.extended_advertising_available);
     assert!(!extended_with_small_scan.scan_response_available);
     assert!(extended_with_small_scan.experimental_mode_enabled);
@@ -1157,7 +1157,7 @@ fn experimental_property_confirmation_requires_runtime_evidence() {
     assert!(!confirm_experimental_property(
         Some("5.88"),
         true,
-        Some(29),
+        Some(7),
         &channels,
         SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY
     ));
@@ -2258,7 +2258,7 @@ async fn optional_property_read_value_kept_and_missing_key_keeps_scan_response_i
     assert_eq!(candidates[0].carrier, AdvertisementCarrier::ScanResponse);
     assert_eq!(
         candidates[0].scan_response_manufacturer_data,
-        Some(full_payload())
+        Some(full_payload()[BASE_PAYLOAD_LEN..].to_vec())
     );
 }
 
@@ -2357,13 +2357,11 @@ async fn register_candidates_selects_extended_for_full_payload() {
 
 /// [SCN-011 | SCN-026 | spec-ble-advertisement | FR-043 | UR-013 | BR-009 |
 /// NFR-011 | BT-005 | TC-004]
-/// Scan response carries the full 26-byte payload in
-/// ScanResponseManufacturerData while ManufacturerData carries the valid
-/// 22-byte base advertisement within legacy limits.
+/// Both fragments of the encoded envelope fit within the carrier budgets.
 #[tokio::test]
-async fn register_candidates_selects_scan_response_with_valid_base() {
+async fn register_candidates_selects_split_scan_response() {
     let backend = ScriptedBackend::new().with_register_repeat(accepted());
-    let profile = scan_only_profile();
+    let profile = CapabilityProfile::from_capabilities(confirmed_capabilities(31, 8, &[]));
     let base = base_payload();
     let full = full_payload();
 
@@ -2376,8 +2374,11 @@ async fn register_candidates_selects_scan_response_with_valid_base() {
     assert_eq!(candidates.len(), 1);
     let candidate = &candidates[0];
     assert_eq!(candidate.carrier, AdvertisementCarrier::ScanResponse);
-    assert_eq!(candidate.manufacturer_data, base);
-    assert_eq!(candidate.scan_response_manufacturer_data, Some(full));
+    assert_eq!(candidate.manufacturer_data, full[..BASE_PAYLOAD_LEN]);
+    assert_eq!(
+        candidate.scan_response_manufacturer_data.as_deref(),
+        Some(&full[BASE_PAYLOAD_LEN..])
+    );
     assert_eq!(candidate.secondary_channel, None);
     assert!(candidate.has_experimental_properties());
     assert!(candidate.validate(31).is_ok());
@@ -2396,7 +2397,7 @@ async fn register_candidates_selects_scan_response_with_valid_base() {
                 .unwrap()
                 .len()
         ),
-        30
+        8
     );
 }
 
@@ -2459,7 +2460,7 @@ async fn register_candidates_falls_back_to_base_payload_with_warning() {
 
 /// [SCN-033 | SCN-028 | SCN-045 | spec-ble-advertisement | FR-043 | UR-013 |
 /// BR-009 | NFR-011 | BT-005 | BT-009 | BT-010]
-/// When MaxScnRspLen is at least 30 but the support-confirmation predicate is
+/// When MaxScnRspLen is at least 8 but the support-confirmation predicate is
 /// unconfirmed, the experimental scan response property is never attempted
 /// and the base fallback registers with a warning.
 #[tokio::test]
@@ -2512,8 +2513,25 @@ async fn rejected_scan_response_property_advances_to_base_fallback() {
     let backend = ScriptedBackend::new()
         .with_register_results(vec![rejected(ERR_INVALID_ARGUMENTS), accepted()]);
     let profile = scan_only_profile();
-    let base = base_payload();
-    let full = full_payload();
+    let keys = BleKeyDerivation::new(SECRET_KEY.to_vec());
+    let base = ble::build_mcf_base_advertisement_with_account(
+        DEVICE_KIND_BUDS,
+        AudioState::Idle,
+        &keys,
+        [0; 6],
+        0x0080,
+    );
+    let full = ble::build_mcf_advertisement_with_account(
+        DEVICE_KIND_BUDS,
+        AudioState::Idle,
+        &keys,
+        [0; 6],
+        0x0080,
+        Some(BudsAdRecord {
+            adv_id: 0xB601,
+            flags: 0x6C,
+        }),
+    );
 
     let selected = register_candidates(&backend, &profile, base.clone(), Some(full))
         .await
@@ -2531,6 +2549,12 @@ async fn rejected_scan_response_property_advances_to_base_fallback() {
         classify_registration_error(Some(ERR_INVALID_ARGUMENTS), true),
         RejectionClass::CapabilityRejected
     );
+
+    assert_eq!(candidates[0].manufacturer_data[15], 10);
+    assert_eq!(candidates[1].manufacturer_data.len(), 22);
+    assert_eq!(candidates[1].manufacturer_data[15], 6);
+    assert!(candidates[1].scan_response_manufacturer_data.is_none());
+    assert!(ble::parse_mcf_manufacturer_data(&base, &keys).is_some());
 
     let text = logs.text().to_ascii_lowercase();
     assert!(
@@ -3190,8 +3214,8 @@ async fn parser_results_are_carrier_independent() {
     let audio = AudioState::Streaming;
     let bt = [0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a];
     let buds = BudsAdRecord {
-        adv_id: 0x4321,
-        flags: 0x03,
+        adv_id: 0xB601,
+        flags: 0x6C,
     };
     let full = ble::build_mcf_advertisement_with_account(
         DEVICE_KIND_BUDS,
@@ -3203,6 +3227,10 @@ async fn parser_results_are_carrier_independent() {
     );
     let base =
         ble::build_mcf_base_advertisement_with_account(DEVICE_KIND_BUDS, audio, &keys, bt, 0x0080);
+    assert_eq!(full.len(), 26);
+    assert_eq!(full[15], 10);
+    assert_eq!(base.len(), 22);
+    assert_eq!(base[15], 6);
     let expected =
         ble::parse_mcf_manufacturer_data(&full, &keys).expect("direct full payload parses");
 
@@ -3222,14 +3250,26 @@ async fn parser_results_are_carrier_independent() {
     assert_parsed_mcf_equal(&parsed_extended, &expected);
 
     let scan_backend = ScriptedBackend::new().with_register_repeat(accepted());
-    let selected = register_candidates(&scan_backend, &scan_only_profile(), base, Some(full))
-        .await
-        .expect("scan response carrier registers");
+    let selected = register_candidates(
+        &scan_backend,
+        &scan_only_profile(),
+        base,
+        Some(full.clone()),
+    )
+    .await
+    .expect("scan response carrier registers");
     assert_eq!(selected, AdvertisementCarrier::ScanResponse);
-    let scan_payload = scan_backend.candidates()[0]
-        .scan_response_manufacturer_data
-        .clone()
-        .expect("scan response carries full payload");
+    let candidates = scan_backend.candidates();
+    let candidate = &candidates[0];
+    let suffix = candidate.scan_response_manufacturer_data.as_deref().unwrap();
+    assert_eq!(candidate.manufacturer_data.len(), 22);
+    assert_eq!(suffix.len(), 4);
+    let scan_payload = [candidate.manufacturer_data.as_slice(), suffix].concat();
+    assert_eq!(scan_payload, full);
+    let mut decoded = scan_payload.clone();
+    assert!(keys.deobfuscate(&mut decoded, &[]));
+    assert_eq!(&decoded[16..22], &[0x51, 0, 0x80, 0, 0x48, 0]);
+    assert_eq!(&decoded[22..], &[0x33, 0xB6, 0x01, 0x6C]);
     let parsed_scan = ble::parse_mcf_manufacturer_data(&scan_payload, &keys)
         .expect("scan response payload parses");
     assert_parsed_mcf_equal(&parsed_scan, &expected);
@@ -3473,7 +3513,7 @@ async fn advertiser_loop_handles_updates_unregister_errors_and_shutdown() {
     let logs = CapturedLogs::new();
     let _guard = capture_guard(&logs);
     let backend = ScriptedBackend::new()
-        .with_query_ok(confirmed_capabilities(31, 29, &[]))
+        .with_query_ok(confirmed_capabilities(31, 7, &[]))
         .with_unregister_error(RegistrationError::named("org.bluez.Error.Failed"));
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let mut keys = BleKeyDerivation::new(SECRET_KEY.to_vec());
@@ -3528,7 +3568,7 @@ async fn advertiser_loop_rotation_timer_refreshes_registration() {
     let logs = CapturedLogs::new();
     let _guard = capture_guard(&logs);
     let backend = ScriptedBackend::new()
-        .with_query_ok(confirmed_capabilities(31, 29, &[]))
+        .with_query_ok(confirmed_capabilities(31, 7, &[]))
         .with_unregister_error(RegistrationError::named("org.bluez.Error.Failed"));
     let backend_for_loop = backend.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -3603,7 +3643,7 @@ async fn advertiser_task_startup_failure_child() {
     if std::env::var("SEUIL_TEST_BLE_CHILD").as_deref() != Ok("advertiser-startup-failure") {
         return;
     }
-    let backend = ScriptedBackend::new().with_query_ok(confirmed_capabilities(31, 29, &[]));
+    let backend = ScriptedBackend::new().with_query_ok(confirmed_capabilities(31, 7, &[]));
     let keys = BleKeyDerivation::new(SECRET_KEY.to_vec());
     let (_tx, rx) = tokio::sync::mpsc::channel(1);
     let result = advertiser_task(backend.clone(), keys, rx).await;
@@ -4305,7 +4345,7 @@ async fn optional_property_missing_logs_redacted_notice_and_scan_response_still_
     assert_eq!(candidates[0].secondary_channel, None);
     assert_eq!(
         candidates[0].scan_response_manufacturer_data,
-        Some(full_payload())
+        Some(full_payload()[BASE_PAYLOAD_LEN..].to_vec())
     );
 }
 
@@ -4488,7 +4528,7 @@ async fn capability_logs_emit_runtime_evidence_and_conservative_failure_defaults
         );
         assert!(
             text.contains("max_scn_rsp_len_sufficient=true"),
-            "missing parsed MaxScnRspLen >= 30 confirmation input: {text}"
+            "missing parsed MaxScnRspLen >= 8 confirmation input: {text}"
         );
         assert!(
             text.contains("supported_secondary_channels_present=true"),
@@ -4644,10 +4684,10 @@ async fn carrier_scoped_missing_input_confirms_only_affected_carrier() {
         .expect("scan response remains confirmed");
     assert_eq!(selected, AdvertisementCarrier::ScanResponse);
 
-    // MaxScnRspLen below 30: scan response unconfirmed, extended confirmed.
+    // MaxScnRspLen below 8: scan response unconfirmed, extended confirmed.
     let extended_only = CapabilityProfile::from_capabilities(capabilities_with_runtime(
         60,
-        29,
+        7,
         &["2M"],
         Some("5.88"),
         true,
@@ -4690,7 +4730,7 @@ async fn carrier_scoped_missing_input_confirms_only_affected_carrier() {
 /// base fallback only when no confirmed carrier can carry the full payload.
 #[tokio::test]
 async fn extended_max_adv_len_boundaries_advance_in_carrier_order() {
-    let exact_33 = CapabilityProfile::from_capabilities(confirmed_capabilities(33, 29, &["2M"]));
+    let exact_33 = CapabilityProfile::from_capabilities(confirmed_capabilities(33, 7, &["2M"]));
     assert!(exact_33.extended_advertising_available);
     assert!(!exact_33.scan_response_available);
     let backend = ScriptedBackend::new().with_register_repeat(accepted());
@@ -4724,7 +4764,7 @@ async fn extended_max_adv_len_boundaries_advance_in_carrier_order() {
     );
 
     let too_small_without_scan =
-        CapabilityProfile::from_capabilities(confirmed_capabilities(32, 29, &["2M"]));
+        CapabilityProfile::from_capabilities(confirmed_capabilities(32, 7, &["2M"]));
     assert!(!too_small_without_scan.extended_advertising_available);
     assert!(!too_small_without_scan.scan_response_available);
     assert!(too_small_without_scan.secondary_channel_confirmed);
@@ -4802,7 +4842,7 @@ async fn experimental_mode_off_selects_base_fallback() {
 /// [SCN-033 | SCN-045 | SCN-041 | SCN-027 |
 /// spec-ble-advertisement | FR-042 | FR-043 | UR-013 | BR-009 | NFR-011 |
 /// TC-004 | TC-008 | BT-005 | BT-009]
-/// When `MaxScnRspLen >= 30` but runtime support is unconfirmed (version
+/// When `MaxScnRspLen >= 8` but runtime support is unconfirmed (version
 /// below 5.83, absent version, experimental mode off, or runtime evidence not
 /// collected) and extended cannot fit, the base fallback is reachable.
 #[tokio::test]
@@ -4833,8 +4873,8 @@ async fn unconfirmed_scan_response_falls_back_to_base_payload() {
             },
         ),
         (
-            "max_scn_rsp_len_below_30",
-            capabilities_with_runtime(31, 29, &["2M"], Some("5.88"), true),
+            "max_scn_rsp_len_below_8",
+            capabilities_with_runtime(31, 7, &["2M"], Some("5.88"), true),
         ),
     ];
 

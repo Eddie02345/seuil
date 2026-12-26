@@ -47,8 +47,9 @@ pub const MANUFACTURER_AD_HEADER_LEN: usize = 4;
 pub const BASE_PAYLOAD_LEN: usize = 22;
 /// Length of the 26-byte full Samsung MCF payload including the type-3 record.
 pub const FULL_PAYLOAD_LEN: usize = 26;
-/// Minimum scan response entry length for the full 26-byte payload.
-pub const SCAN_RESPONSE_FULL_ENTRY_LEN: usize = MANUFACTURER_AD_HEADER_LEN + FULL_PAYLOAD_LEN;
+/// Scan response AD entry for the suffix of the encoded full envelope.
+pub const SCAN_RESPONSE_SPLIT_ENTRY_LEN: usize =
+    MANUFACTURER_AD_HEADER_LEN + (FULL_PAYLOAD_LEN - BASE_PAYLOAD_LEN);
 
 /// BlueZ error names classified by the retry-scope contract. [FR-044]
 pub const ERR_ALREADY_EXISTS: &str = "org.bluez.Error.AlreadyExists";
@@ -199,7 +200,7 @@ impl CapabilityProfile {
             && !capabilities.supported_secondary_channels.is_empty()
             && secondary_channel_confirmed;
         let scan_response_available = (capabilities.max_scn_rsp_len as usize)
-            >= SCAN_RESPONSE_FULL_ENTRY_LEN
+            >= SCAN_RESPONSE_SPLIT_ENTRY_LEN
             && scan_response_manufacturer_data_confirmed;
         let experimental_mode_enabled = evidence.experimental_mode;
         Self {
@@ -468,7 +469,7 @@ pub fn runtime_bluez_evidence(
 /// [FR-043] Confirmation requires all three runtime inputs: a parsed BlueZ
 /// version at or above the 5.83 compatibility baseline, BlueZ experimental mode
 /// enabled, and BlueZ-reported adapter capabilities for the requested property
-/// (`MaxScnRspLen >= 30` for scan response, non-empty
+/// (`MaxScnRspLen >= 8` for scan response, non-empty
 /// `SupportedSecondaryChannels` for extended advertising). Installed XML file
 /// presence is inconclusive and D-Bus acceptance of a property is not
 /// confirmation.
@@ -488,7 +489,7 @@ pub fn confirm_experimental_property(
     match property {
         SECONDARY_CHANNEL_PROPERTY => !supported_secondary_channels.is_empty(),
         SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY => {
-            max_scn_rsp_len.is_some_and(|len| len as usize >= SCAN_RESPONSE_FULL_ENTRY_LEN)
+            max_scn_rsp_len.is_some_and(|len| len as usize >= SCAN_RESPONSE_SPLIT_ENTRY_LEN)
         }
         _ => false,
     }
@@ -1046,7 +1047,7 @@ fn initial_fallback_reason(profile: &CapabilityProfile) -> FallbackReason {
     if !profile.query_succeeded {
         return FallbackReason::CapabilityQueryFailed;
     }
-    if (profile.capabilities.max_scn_rsp_len as usize) < SCAN_RESPONSE_FULL_ENTRY_LEN {
+    if (profile.capabilities.max_scn_rsp_len as usize) < SCAN_RESPONSE_SPLIT_ENTRY_LEN {
         return FallbackReason::ScanResponseUnsupported;
     }
     FallbackReason::ScanResponseSupportUnconfirmed
@@ -1110,11 +1111,22 @@ fn build_candidate(
                 .map(|()| candidate)
         }
         AdvertisementCarrier::ScanResponse => {
-            let scan_payload = full_payload.unwrap_or(base_payload);
+            let full_payload = full_payload.unwrap_or_default();
+            if full_payload.len() != FULL_PAYLOAD_LEN {
+                return Err(BudgetRejection {
+                    carrier,
+                    budget: "split_envelope_length",
+                    payload_bytes: full_payload.len(),
+                    required_bytes: FULL_PAYLOAD_LEN,
+                    limit_bytes: full_payload.len(),
+                });
+            }
+            // Both fragments are slices of the same already encoded envelope.
+            let (primary, scan_response) = full_payload.split_at(BASE_PAYLOAD_LEN);
             let candidate = AdvertisementCandidate {
                 carrier,
-                manufacturer_data: base_payload.to_vec(),
-                scan_response_manufacturer_data: Some(scan_payload.to_vec()),
+                manufacturer_data: primary.to_vec(),
+                scan_response_manufacturer_data: Some(scan_response.to_vec()),
                 secondary_channel: None,
             };
             candidate
@@ -1142,7 +1154,7 @@ pub async fn query_capability_profile<B: AdvertisementBackend>(backend: &B) -> C
             let profile = CapabilityProfile::from_capabilities(capabilities);
             let evidence = &profile.capabilities.runtime_evidence;
             let max_scn_rsp_len_sufficient =
-                (profile.capabilities.max_scn_rsp_len as usize) >= SCAN_RESPONSE_FULL_ENTRY_LEN;
+                (profile.capabilities.max_scn_rsp_len as usize) >= SCAN_RESPONSE_SPLIT_ENTRY_LEN;
             let supported_secondary_channels_present =
                 !profile.capabilities.supported_secondary_channels.is_empty();
             info!(
@@ -1878,7 +1890,7 @@ impl ExtendedAdvertisement {
     }
 }
 
-/// Custom `org.bluez.LEAdvertisement1` object carrying base data and scan response.
+/// Custom `org.bluez.LEAdvertisement1` object carrying both fragments of an MCF envelope.
 struct ScanResponseAdvertisement {
     manufacturer_data: Vec<u8>,
     scan_response_manufacturer_data: Vec<u8>,
