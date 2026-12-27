@@ -12,8 +12,10 @@
 mod auth;
 mod ble;
 mod buds;
+mod cache;
 mod config;
 mod doctor;
+mod gui;
 mod handoff;
 mod media;
 mod protocol;
@@ -106,10 +108,38 @@ enum Commands {
         /// Install the optional BlueZ experimental drop-in under /etc (uses sudo)
         #[arg(long)]
         install_bluez_dropin: bool,
+        /// List paired BlueZ devices as JSON (requires --json)
+        #[arg(long)]
+        devices: bool,
+        /// Enroll the Samsung account and emit NDJSON events (requires --json)
+        #[arg(long)]
+        enroll: bool,
+        /// Validate and apply a phone/Buds selection as JSON (requires --json)
+        #[arg(long)]
+        apply: bool,
+        /// Use the non-interactive JSON output contract
+        #[arg(long)]
+        json: bool,
+        /// Phone Bluetooth MAC address for --apply --json
+        #[arg(long)]
+        phone: Option<String>,
+        /// Galaxy Buds Bluetooth MAC address for --apply --json
+        #[arg(long)]
+        buds: Option<String>,
+        /// Internal consented-terminal result record path; mode 0600
+        #[arg(long, hide = true)]
+        result_file: Option<std::path::PathBuf>,
     },
 
     /// Check runtime dependencies and state without changing anything
-    Doctor,
+    Doctor {
+        /// Serialize the check set as a JSON array
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run the Desktop Mode setup, doctor, and BlueZ guidance GUI
+    Gui,
 
     /// Receive the ms-app:// OAuth callback from the browser
     #[command(hide = true)]
@@ -432,15 +462,50 @@ async fn main() -> Result<()> {
     let mut cli = Cli::parse();
     init_logging(&cli);
 
-    if let Some(Commands::Doctor) = cli.command.as_ref() {
-        std::process::exit(doctor::run(&cli).await);
+    if let Some(Commands::Doctor { json }) = cli.command.as_ref() {
+        std::process::exit(doctor::run(&cli, *json).await);
     }
     if let Some(Commands::Setup {
         reauth,
         install_bluez_dropin,
+        devices,
+        enroll,
+        apply,
+        json,
+        phone,
+        buds,
+        result_file,
     }) = cli.command.as_ref()
     {
+        if let Err(error) = gui::ensure_gui_child_session() {
+            eprintln!(
+                "error: {}",
+                setup::redact_sensitive_text(&format!("{error:#}"))
+            );
+            std::process::exit(1);
+        }
+        if *devices || *enroll || *apply || *json {
+            let code = setup::run_json(
+                &cli,
+                setup::SetupJsonOptions {
+                    reauth: *reauth,
+                    install_bluez_dropin: *install_bluez_dropin,
+                    devices: *devices,
+                    enroll: *enroll,
+                    apply: *apply,
+                    json: *json,
+                    phone: phone.as_deref(),
+                    buds: buds.as_deref(),
+                    result_file: result_file.as_deref(),
+                },
+            )
+            .await;
+            std::process::exit(code);
+        }
         return setup::run(&cli, *reauth, *install_bluez_dropin).await;
+    }
+    if let Some(Commands::Gui) = cli.command.as_ref() {
+        return gui::run(&cli.adapter);
     }
     if let Some(Commands::AuthCallback { url }) = cli.command.as_ref() {
         return auth::browser::send_callback(url).await;
@@ -974,15 +1039,30 @@ async fn main() -> Result<()> {
 }
 
 fn init_logging(cli: &Cli) {
+    let json_mode = matches!(
+        cli.command.as_ref(),
+        Some(Commands::Doctor { json: true } | Commands::Setup { json: true, .. })
+    );
+    if json_mode {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new("off"))
+            .with_writer(std::io::stderr)
+            .try_init();
+        return;
+    }
     let filter = if cli.debug {
         EnvFilter::new("debug")
     } else {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
     };
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 async fn run_auth(cli: &Cli) -> Result<()> {
+    gui::ensure_gui_child_session()?;
     let stored = auth::Credentials::load()?;
     if cli.auth_refresh && stored.is_none() {
         anyhow::bail!("no stored Samsung credentials; run --auth-login first");
@@ -1059,20 +1139,22 @@ async fn run_auth(cli: &Cli) -> Result<()> {
     oauth.credentials(&bundle).save()?;
 
     if cli.auth_login || cli.auth_refresh {
-        // [FR-021] The account key stays out of stdout; it is written to the
-        // encrypted credential store above.
-        println!("Account key: stored in the credential envelope (redacted)");
-        println!(
-            "Enrolled device: {} ({})",
-            bundle.this_device.bt_address, bundle.this_device.device_name
-        );
-        println!("User fingerprint: redacted");
-        println!("Certificate revision: {}", bundle.revision);
-        println!("Peer devices: {}", bundle.devices.len());
-        println!(
-            "Credentials saved to {}",
-            auth::credentials_path().display()
-        );
+        if !auth::json_output_enabled() {
+            // [FR-021] The account key stays out of stdout; it is written to the
+            // encrypted credential store above.
+            println!("Account key: stored in the credential envelope (redacted)");
+            println!(
+                "Enrolled device: {} ({})",
+                bundle.this_device.bt_address, bundle.this_device.device_name
+            );
+            println!("User fingerprint: redacted");
+            println!("Certificate revision: {}", bundle.revision);
+            println!("Peer devices: {}", bundle.devices.len());
+            println!(
+                "Credentials saved to {}",
+                auth::credentials_path().display()
+            );
+        }
     } else {
         info!(
             device_name = %bundle.this_device.device_name,

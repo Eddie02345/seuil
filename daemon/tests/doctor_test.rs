@@ -243,3 +243,82 @@ fn doctor_experimental_line_mentions_required_mode_and_base_fallback() {
         "doctor line must not claim the flag is unused: {line}"
     );
 }
+
+// [AC-8 | SPEC-001 | FR-050 | FR-001 | UR-015 | BR-003]
+// GIVEN stdout cannot be written, WHEN `seuil doctor --json` runs, THEN it
+// exits 2 with empty stdout and exactly one redacted stderr line naming the
+// failing subsystem.
+#[test]
+fn doctor_json_exit_two_contract() {
+    use std::fs::OpenOptions;
+    use std::process::Stdio;
+
+    let home = DoctorTestDir::new("json-exit2");
+    let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_seuil"))
+        .args(["doctor", "--json"])
+        .env("HOME", home.path())
+        .env("MCFDS_CONFIG_DIR", home.path())
+        .env("XDG_RUNTIME_DIR", home.path())
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}", home.path().join("no-bus").display()),
+        )
+        .stdout(Stdio::from(full))
+        .output()
+        .expect("the built binary must run");
+    assert_eq!(output.status.code(), Some(2), "exit-2 contract violated");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "exit 2 must write one stderr line: {stderr}"
+    );
+    assert!(
+        lines[0].starts_with("internal error:"),
+        "exit-2 line must be a redacted internal error: {stderr}"
+    );
+}
+
+// [AC-9 | SPEC-001 | FR-050 | UR-015] Plain doctor keeps its one-line-per-check
+// text output and exit code when --json is absent; --json changes only format.
+#[test]
+fn plain_doctor_output_regression_with_json_present() {
+    let home = DoctorTestDir::new("plain-regression");
+    let plain = Command::new(env!("CARGO_BIN_EXE_seuil"))
+        .arg("doctor")
+        .env("HOME", home.path())
+        .env("MCFDS_CONFIG_DIR", home.path())
+        .env("XDG_RUNTIME_DIR", home.path())
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}", home.path().join("no-bus").display()),
+        )
+        .output()
+        .expect("the built binary must run");
+    let stdout = String::from_utf8_lossy(&plain.stdout).into_owned();
+    assert!(
+        !stdout.trim_start().starts_with('['),
+        "plain doctor must stay plain text: {stdout}"
+    );
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        8,
+        "plain doctor keeps one line per check: {stdout}"
+    );
+    for line in lines {
+        let tag = line.split_whitespace().next().unwrap_or("");
+        assert!(
+            matches!(tag, "pass" | "info" | "warn" | "fail"),
+            "plain doctor keeps its tag vocabulary: {line}"
+        );
+    }
+}

@@ -1,0 +1,528 @@
+{
+  "feature": "SteamOS / Steam Deck install and service support",
+  "spec_file": "specs/spec-steamos-deck-support.md",
+  "parent_feature": null,
+  "sub_features": [],
+  "feature_type": "General",
+  "status": "Review",
+  "version": "1.2",
+  "revision": 2,
+  "requirement_refs": [
+    "BR-002",
+    "BR-003",
+    "BR-010",
+    "UR-001",
+    "UR-002",
+    "UR-009",
+    "UR-014",
+    "UR-015",
+    "FR-001",
+    "FR-002",
+    "FR-003",
+    "FR-004",
+    "FR-005",
+    "FR-006",
+    "FR-007",
+    "FR-030",
+    "FR-047",
+    "FR-048",
+    "FR-049",
+    "FR-050",
+    "FR-051",
+    "FR-052",
+    "FR-053",
+    "FR-054",
+    "FR-055",
+    "NFR-006",
+    "NFR-009",
+    "NFR-012",
+    "NFR-013"
+  ],
+  "related_decision_records": [
+    "docs/decisions/003-steamos-deck-support.md"
+  ],
+  "assumptions": [
+    "Current SteamOS image presence of kdialog, zenity, xdg-utils, and desktop-file-utils is unverified and pending a live check; kdialog is preferred with zenity fallback.",
+    "Flatpak browser handoff of the ms-app:// custom scheme is unverified; the pasted callback URL path remains available.",
+    "Whether the SteamOS /etc migration allowlist already covers systemd/system/bluetooth.service.d/override.conf is unverified; the allowlist caveat stays printed.",
+    "No physical Steam Deck or SteamOS VM is used in this sprint; live SteamOS checks and the live doctor pass remain recorded as unverified."
+  ],
+  "requirements": [
+    {
+      "id": "REQ-spec-steamos-deck-support-001",
+      "name": "Prebuilt install path",
+      "traces_to": ["FR-002", "UR-001", "BR-002"],
+      "statement": "The installer SHALL provide `--from-release`, which downloads the release artifact into `~/.local/bin` and runs no compiler or package manager.",
+      "scenarios": [
+        "Fresh Deck",
+        "Download or verification failure"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-002",
+      "name": "Unit survives session-mode changes",
+      "traces_to": ["FR-003", "UR-001", "BR-002"],
+      "statement": "The user unit SHALL keep the daemon started across a Gaming Mode to Desktop Mode switch, start on a pure Gaming Mode boot, and wait for Bluetooth readiness with backoff instead of exiting when BlueZ is not yet up.",
+      "scenarios": [
+        "Mode round trip",
+        "Bluetooth not ready at login"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-003",
+      "name": "Optional dependencies degrade, never abort",
+      "traces_to": ["FR-004", "UR-002", "BR-002"],
+      "statement": "A missing optional tool SHALL produce a persistent warning and disable only the matching feature, with a failing invocation of a present tool distinguished from a missing service record.",
+      "scenarios": [
+        "sdptool missing on SteamOS",
+        "sdptool exits non-zero",
+        "pactl or playerctl missing"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-004",
+      "name": "BlueZ drop-in printed, written only behind a flag",
+      "traces_to": ["FR-005", "UR-001", "UR-002", "BR-002"],
+      "statement": "Setup SHALL print the optional `bluetooth.service.d` override content and the exact privileged install command, write `/etc` only behind an explicit flag, and include the SteamOS `/etc` allowlist caveat.",
+      "scenarios": [
+        "Default setup run",
+        "Flag run",
+        "Privileged write fails"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-005",
+      "name": "Portable release artifact",
+      "traces_to": ["FR-006", "UR-001", "NFR-006", "BR-002"],
+      "statement": "The release pipeline SHALL produce an x86_64 gnu artifact verified against the glibc 2.31 baseline with no OpenSSL linkage.",
+      "scenarios": [
+        "Verification passes",
+        "Verification fails"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-006",
+      "name": "Documentation and decision record",
+      "traces_to": ["FR-007", "UR-001", "UR-002", "BR-002"],
+      "statement": "The README and a numbered decision record under `docs/decisions/` SHALL document the Steam Deck path and the SteamOS install architecture.",
+      "scenarios": [
+        "Reader follows the README",
+        "Decision record content",
+        "Documentation missing"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-007",
+      "name": "ExecStart uses the running executable path, systemd-quoted",
+      "traces_to": ["FR-030", "UR-009", "BR-002"],
+      "statement": "Setup SHALL write the running executable path into the user unit ExecStart, supporting packaged `/usr/bin/seuil` and portable `~/.local/bin/seuil`, and SHALL render the path as one systemd-quoted argument with embedded quotes and backslashes escaped and each percent doubled; `~/.local/bin` remains the documented default install path.",
+      "scenarios": [
+        "Portable executable path",
+        "Packaged executable path",
+        "Path with spaces quoted as one argument",
+        "Quotes and backslashes escaped",
+        "Percent doubled for specifier safety"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-008",
+      "name": "Desktop Mode GUI subcommand and session gate",
+      "traces_to": ["FR-047", "UR-014", "BR-010"],
+      "statement": "The `seuil gui` subcommand SHALL drive the Desktop Mode setup flow with no terminal typing, write files only under `$HOME` except the explicitly consented existing flag-gated `/etc` BlueZ drop-in path, render the repeat launcher `Exec=` as one desktop-entry-quoted argument with reserved characters escaped and `%` doubled, and refuse `seuil gui` and its GUI-driven setup, enrollment, and sign-in child phases outside a graphical desktop session while leaving direct terminal `seuil setup` behavior unchanged.",
+      "acceptance_criteria": "The repeat launcher opens the GUI in Desktop Mode with no terminal typing, `seuil gui` self-writes the repeat launcher atomically under `$HOME` with desktop-entry `Exec=` escaping and `%` doubling that passes `desktop-file-validate` for paths containing spaces, quotes, backslashes, dollars, backticks, and `%`, a missing graphical session refuses `seuil gui` and its GUI-driven child phases with a non-zero exit and no config, credential, or unit write while direct terminal `seuil setup` is unchanged, a missing dialog backend reports on stderr and exits non-zero, and the only exception to `$HOME` containment is the explicitly consented existing drop-in path.",
+      "scenarios": [
+        "Repeat launcher starts the GUI",
+        "Repeat launcher self-install under $HOME",
+        "Repeat launcher Exec escapes path characters",
+        "Outside a graphical desktop session",
+        "Consented drop-in exception",
+        "Missing dialog backend",
+        "Dialog backend selection order"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-009",
+      "name": "Bootstrap one-click prebuilt install under $HOME",
+      "traces_to": ["FR-048", "UR-014", "UR-001", "BR-010"],
+      "statement": "The release bootstrap desktop entry SHALL install the published prebuilt release artifact under `$HOME` through `install.sh --from-release` with SHA-256 checksum verification, remove partial artifacts on failure, invoke no compiler, package manager, or rootfs write, and keep scratch and cache paths resolving under `$HOME` (`$HOME/.cache` when `XDG_CACHE_HOME` is unset or outside `$HOME`).",
+      "acceptance_criteria": "A fresh Desktop Mode bootstrap run executes the fixed static `sh -c` entry whose script is one desktop-entry double-quoted argument with reserved characters backslash-escaped and every `%` doubled, installs `~/.local/bin/seuil` checksum-verified, and starts `seuil gui`; checksum or download failure leaves no partial executable and shows the failing stage through `kdialog --error`, then `zenity --error`, then the documented cache error log when neither exists; missing bootstrap tools are named with a non-zero exit; and every scratch path stays under the fake or real `$HOME` even when `XDG_CACHE_HOME` points outside it.",
+      "scenarios": [
+        "Fresh Desktop Mode install",
+        "Bootstrap Exec escapes special characters",
+        "Cache outside $HOME falls back",
+        "Checksum mismatch or download failure",
+        "Missing bootstrap tool",
+        "Scratch stays under $HOME",
+        "Bootstrap failure surfaces the failing stage",
+        "Bootstrap failure dialog backend selection"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-010",
+      "name": "GUI setup flow",
+      "traces_to": ["FR-049", "UR-014", "UR-006", "BR-010", "BR-004"],
+      "statement": "The GUI setup flow SHALL drive account enrollment and sign-in handoff with browser open and pasted callback fallback, list paired phone and Buds devices for selection with distinct addresses that appear in the paired device list, write config.toml atomically with mode 0600 in a 0700 directory, install, reload, enable, and restart the user unit through the existing user-systemd path using the running executable path, and show redacted errors.",
+      "acceptance_criteria": "Enrollment proceeds by browser handoff or pasted callback line, timeout or cancel ends cleanly with Retry or Cancel, device selection rejects duplicates and unlisted addresses without writing config, apply writes mode 0600 config in a 0700 directory and runs the existing user-systemd daemon-reload, enable, and restart sequence (restart starts the unit when inactive, with no separate start step) using the running executable path, and errors expose no secret material while previous files stay intact.",
+      "scenarios": [
+        "Enrollment with browser handoff",
+        "Pasted callback URL fallback",
+        "Enrollment timeout or cancellation",
+        "Paired device selection with roles",
+        "Same device selected twice",
+        "Address absent from the paired device list",
+        "No paired devices",
+        "Apply writes config and starts the unit",
+        "Redacted errors and intact previous files"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-011",
+      "name": "Setup JSON CLI contract",
+      "traces_to": ["FR-050", "UR-014", "UR-006", "BR-010"],
+      "statement": "`seuil setup` SHALL provide the non-interactive JSON modes `--devices --json`, `--enroll [--reauth] --json`, and `--apply --phone <MAC> --buds <MAC> [--adapter <name>] [--install-bluez-dropin] --json` with the stable documented schema and defined failure contract, while existing interactive `seuil setup` remains unchanged.",
+      "acceptance_criteria": "Each mode emits its documented JSON or NDJSON schema with no secret fields, enrollment failures end with the defined `failed` event code and non-zero exit (`cancel` covers user cancel by stdin close and closed input, with the GUI reading the event and waiting for child exit before terminating after a grace), apply returns `privileged_command` as one newline-separated string of exact privileged commands or an empty string when none are resolvable, apply rejects invalid or unlisted selections without modifying files, no `sudo` runs without `--install-bluez-dropin`, and interactive `seuil setup` behavior is unchanged.",
+      "scenarios": [
+        "Devices JSON object",
+        "Empty device list",
+        "BlueZ failure in devices JSON",
+        "Enrollment event stream",
+        "Enrollment failure, timeout, or cancel contract",
+        "Apply JSON result and validation",
+        "Drop-in flag gate in apply JSON",
+        "Existing CLI behavior unchanged"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-012",
+      "name": "Doctor JSON contract and exit-2 stderr",
+      "traces_to": ["FR-050", "FR-001", "UR-015", "UR-002", "BR-003"],
+      "statement": "`seuil doctor --json` SHALL print one JSON array of check objects carrying `blocking`, `name`, `status` (`pass`, `info`, `warn`, or `fail`), and `detail`, preserving exit codes 0 (every blocking check passes), 1 (a blocking check fails), and 2 (internal error with empty stdout and one redacted stderr line naming the failing subsystem).",
+      "acceptance_criteria": "The JSON schema matches the documented fields, status values use only the four markers, exit codes 0, 1, and 2 match the existing contract, exit 2 writes nothing to stdout and exactly one redacted internal-error line to stderr, and plain doctor output is unchanged.",
+      "scenarios": [
+        "Doctor JSON and exit codes",
+        "Doctor JSON status markers",
+        "Exit-2 stderr contract",
+        "Plain doctor unchanged"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-013",
+      "name": "GUI doctor results",
+      "traces_to": ["FR-051", "UR-015", "UR-002", "BR-003"],
+      "statement": "The GUI SHALL run `seuil doctor --json` and display one line per check with pass, info, warn, and fail markers plus the printed next action, treating `info` lines as informational without a failure status and interpreting exit codes 0 as pass, 1 as blocking failure, and 2 as internal error using the defined exit-2 stderr line.",
+      "acceptance_criteria": "The GUI renders all four markers with next actions, `info` lines never count as failures, exit 0 and 1 map to pass and blocking failure, and exit 2 renders the stderr internal-error line and never reports pass.",
+      "scenarios": [
+        "Doctor passes in the GUI",
+        "Info lines rendered",
+        "Blocking failure in the GUI",
+        "Internal error in the GUI"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-014",
+      "name": "BlueZ drop-in guidance and explicit consent",
+      "traces_to": ["FR-052", "UR-015", "UR-001", "BR-010"],
+      "statement": "The GUI SHALL show the existing BlueZ experimental drop-in guidance including the override content, exact privileged commands, and the SteamOS `/etc` allowlist caveat, writing `/etc` only after explicit user consent through the existing flag-gated `--install-bluez-dropin` path with no new elevation mechanism and writing nothing under `/etc` by default.",
+      "acceptance_criteria": "Default guidance writes nothing under `/etc` and invokes no `sudo`, explicit consent runs only the existing flag-gated path through the existing `sudo` prompt with no `pkexec`, polkit rule, or password capture, decline writes nothing, and failure names the failed command while doctor stays available.",
+      "scenarios": [
+        "Default shows guidance and writes nothing",
+        "Explicit consent runs the existing flag path",
+        "Consent declined",
+        "Privileged write fails",
+        "No GUI password capture or new elevation"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-015",
+      "name": "Decky Loader optional and never required",
+      "traces_to": ["FR-053", "UR-014", "UR-001", "BR-010"],
+      "statement": "Install, setup, and doctor SHALL run without Decky Loader, leaving any Decky Loader plugin optional and out of build scope.",
+      "acceptance_criteria": "Install, GUI setup, and doctor complete with Decky Loader absent, and no release asset, install path, or documentation presents Decky as required.",
+      "scenarios": [
+        "Decky absent",
+        "No required Decky path"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-016",
+      "name": "Hermetic test strategy and unverified live checks",
+      "traces_to": ["FR-054", "UR-015", "UR-007", "BR-010"],
+      "statement": "The test suite SHALL cover the JSON CLI contract, GUI state machine, launcher entries, and bootstrap scratch behavior hermetically while recording pending live SteamOS checks as unverified and never claiming physical Steam Deck hardware verification.",
+      "acceptance_criteria": "Automated tests cover devices, enroll, apply, and doctor JSON schemas, enrollment `failed` events, exit-2 stderr, info status, config and directory modes, paired-list validation, drop-in sudo gating, doctor exit codes, scripted GUI flows without a display, desktop-file validation on both entries including desktop-entry special characters in the repeat launcher path and bootstrap `Exec=`, `sh -n` on the extracted bootstrap script after desktop-entry unquoting, `bash -n install.sh`, and bootstrap `$HOME` scratch containment; pending live checks are listed unverified; no report claims hardware verification.",
+      "scenarios": [
+        "Contract and GUI tests exist",
+        "Pending live checks recorded unverified",
+        "Missing coverage",
+        "Desktop entries and script validate in CI"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-017",
+      "name": "Release bootstrap assets and launcher ownership",
+      "traces_to": ["FR-055", "UR-014", "UR-001", "BR-010"],
+      "statement": "The release pipeline SHALL publish the bootstrap desktop entry `seuil-setup-bootstrap.desktop` and `install.sh` beside the prebuilt tarball and `.sha256` sidecar pinned to the release tag, with the bootstrap entry downloading tag-pinned `install.sh`, running `install.sh --from-release` under `$HOME`, and starting `~/.local/bin/seuil gui`, while `seuil gui` owns the repeat-launch `~/.local/share/applications/seuil-setup.desktop` entry.",
+      "acceptance_criteria": "Tagged release assets include the tarball, `.sha256`, `install.sh`, and `seuil-setup-bootstrap.desktop`; the bootstrap entry pins the tag and passes `desktop-file-validate`; `install.sh` passes `bash -n`; a fresh Deck bootstrap installs and starts `seuil gui`; and bootstrap and repeat launcher names and owners stay distinct.",
+      "scenarios": [
+        "Release publishes bootstrap assets",
+        "Fresh Deck bootstrap flow",
+        "Bootstrap and repeat launcher names are distinct",
+        "Browser download rename guidance"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-018",
+      "name": "Containment, argv-only subprocesses, and no secrets in GUI output",
+      "traces_to": ["NFR-012", "BR-010", "BR-004", "FR-050", "FR-052"],
+      "statement": "The GUI and bootstrap SHALL write only under `$HOME` except the explicitly consented existing flag-gated `/etc` drop-in path, resolve cache and scratch paths under `$HOME` (falling back to `$HOME/.cache` when `XDG_CACHE_HOME` is unset or outside `$HOME`), use no elevation mechanism (no `pkexec` or polkit rule), invoke dialog and tool subprocesses with argument vectors and no shell interpolation for dynamic or untrusted values (allowing only the release bootstrap entry's fixed desktop-entry double-quoted `sh -c` script that interpolates no untrusted input), and keep account keys, tokens, callback URLs, and credentials out of dialogs, JSON events, and logs.",
+      "acceptance_criteria": "Default flows inventory every written path under `$HOME` with `XDG_CACHE_HOME` unset or outside `$HOME`, hostile device names or error text cannot inject commands or options, the static bootstrap `sh -c` script passes inspection for zero untrusted interpolation, full-flow outputs contain no secret material, and no `pkexec`, polkit rule, package manager, rootfs write, or `steamos-readonly disable` is used.",
+      "scenarios": [
+        "Default writes stay under $HOME",
+        "Hostile device name cannot inject commands",
+        "No secret material in GUI outputs",
+        "No shell interpolation in subprocess calls",
+        "No elevation mechanism beyond existing consent path"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-019",
+      "name": "Testable GUI backend seam and honest verification status",
+      "traces_to": ["NFR-013", "BR-010", "FR-054"],
+      "statement": "The GUI state machine SHALL be separable from dialog execution behind a testable backend seam, with scripted GUI tests asserting each flow without a display and pending live SteamOS checks recorded as unverified until executed on hardware or a SteamOS VM.",
+      "acceptance_criteria": "Scripted backend tests drive enrollment events, pasted callback fallback, duplicate device rejection, apply error, doctor pass and fail, and drop-in consent without a display; no document or acceptance record claims physical Steam Deck verification; pending live checks remain listed.",
+      "scenarios": [
+        "GUI logic testable without a display",
+        "No false hardware verification claim"
+      ]
+    },
+    {
+      "id": "REQ-spec-steamos-deck-support-020",
+      "name": "No-terminal bootstrap documentation and pending live verification",
+      "traces_to": ["FR-007", "FR-054", "UR-001", "UR-002", "BR-002"],
+      "statement": "The README SHALL document the no-terminal bootstrap path (download and rename `seuil-setup-bootstrap.desktop`, execute it in Desktop Mode, or paste the single fallback command), the documented bootstrap failure log path `$HOME/.cache/seuil/bootstrap-error.log` used when neither `kdialog` nor `zenity` exists, and record live SteamOS verification as pending.",
+      "acceptance_criteria": "The README names the bootstrap desktop asset and rename step, the Desktop Mode execution path, the single paste fallback, and the bootstrap failure log path used when no dialog tool exists, and lists live SteamOS checks as pending until run on hardware or a SteamOS VM.",
+      "scenarios": [
+        "Reader follows the no-terminal bootstrap instructions",
+        "Live SteamOS checks recorded pending"
+      ]
+    }
+  ],
+  "non_functional_requirements": [
+    {
+      "id": "NFR-006",
+      "statement": "The portable install default SHALL live under `$HOME` at the settled paths: binary at `~/.local/bin`, config and credentials at `~/.config/seuil/`, user unit at `~/.config/systemd/user/`; setup SHALL also support packaged executable paths such as `/usr/bin/seuil` by writing the running executable path into unit ExecStart with systemd quoting; any suggested `/etc` change documents the SteamOS allowlist caveat; the portable artifact runs on glibc 2.31 or newer with no OpenSSL linkage.",
+      "verified_by": "Path inventory, setup path tests, plus linkage check in CI"
+    },
+    {
+      "id": "NFR-009",
+      "statement": "BlueZ 5.83 or newer is the minimum runtime version.",
+      "verified_by": "Dependency table review"
+    },
+    {
+      "id": "NFR-012",
+      "statement": "The GUI and bootstrap SHALL write only under `$HOME` except the explicitly consented existing flag-gated `/etc` drop-in path, SHALL resolve cache and scratch paths under `$HOME` (falling back to `$HOME/.cache` when `XDG_CACHE_HOME` is unset or outside `$HOME`), SHALL add no elevation mechanism (no `pkexec` or polkit rule), SHALL invoke dialog and tool subprocesses with argument vectors and no shell interpolation for dynamic or untrusted values (allowing only the release bootstrap entry's fixed desktop-entry double-quoted `sh -c` script that interpolates no untrusted input), and SHALL keep account keys, tokens, callback URLs, and credentials out of dialogs, JSON events, and logs.",
+      "verified_by": "Path inventory, injection tests, secret-output inspection, and elevation review"
+    },
+    {
+      "id": "NFR-013",
+      "statement": "The GUI state machine SHALL be separable from dialog execution behind a testable backend seam, and no requirement, test, or document SHALL claim physical Steam Deck hardware verification; pending live SteamOS checks SHALL remain recorded as unverified until executed on hardware or a SteamOS VM.",
+      "verified_by": "Scripted GUI tests plus unverified checklist review"
+    }
+  ],
+  "diagrams": [
+    {
+      "name": "Desktop Mode install and GUI data flow",
+      "source": null,
+      "rendered": false,
+      "note": "mermaid-cli rendering not verified in this step; Mermaid source embedded in specs/spec-steamos-deck-support.md under Change log 2026-12-27 Data flow"
+    },
+    {
+      "name": "GUI state machine",
+      "source": null,
+      "rendered": false,
+      "note": "mermaid-cli rendering not verified in this step; Mermaid source embedded in specs/spec-steamos-deck-support.md under Change log 2026-12-27 GUI state machine"
+    }
+  ],
+  "change_log": [
+    {
+      "version": "1.2",
+      "date": "2026-12-27",
+      "summary": "Adds the Desktop Mode GUI and one-click launcher delta for FR-047 to FR-055, NFR-012, and NFR-013 while preserving existing Steam Deck contracts.",
+      "added": [
+        "Architecture and components, file and path inventory under $HOME, the two distinct desktop entries, data flow flowchart, GUI state machine, enrollment event contract, device listing and selection, apply validation, doctor JSON schema and exit-2 stderr contract, BlueZ consent flow, cache and TMPDIR containment, error handling, observability and redaction, and test strategy",
+        "Requirements 008 to 020 with scenarios and acceptance criteria for FR-047 to FR-055, NFR-012, NFR-013, and the no-terminal bootstrap documentation delta",
+        "Data flow and state transition Mermaid code fences"
+      ],
+      "modified": [
+        "Metadata requirement refs, description revision note, triggered by, required data, output/outcome, error handling, events emitted and consumed, dependencies, and traceability",
+        "Events emitted and Events consumed replace the Not applicable statements with the JSON and NDJSON contracts",
+        "Traceability adds FR-001, FR-007, FR-030, FR-047 to FR-055, UR-002, UR-009, UR-014, UR-015, BR-003, BR-010, NFR-009, NFR-012, and NFR-013 rows",
+        "Repeat launcher Exec defines desktop-entry quoting and percent doubling for the running executable path; bootstrap Exec uses a fixed static script rendered as one desktop-entry double-quoted argument with reserved characters backslash-escaped and percent doubled, with kdialog then zenity failure dialogs and a documented cache error log fallback; enrollment cancel maps to stdin close, terminal cancel, and event-before-termination ordering; apply uses restart (starting an inactive unit) and sets privileged_command to one newline-separated command string or an empty string",
+        "Path inventory corrects the fallback callback socket to HOME/.config/seuil/auth.sock and records the existing MCFDS_AUTH_SOCKET override (daemon/src/auth/browser.rs:30-38; docs/decisions/010-steamos-desktop-gui.md:38)",
+        "Existing requirements and the 2026-12-18 delta remain unchanged"
+      ],
+      "removed": [
+        "The Not applicable statement in Events emitted and Events consumed, replaced by the defined JSON and event contracts"
+      ]
+    },
+    {
+      "version": "1.1",
+      "date": "2026-12-18",
+      "summary": "Adds the ExecStart running executable path requirement with systemd quoting and records BlueZ 5.83 as the minimum version.",
+      "added": [
+        "Requirement: ExecStart uses the running executable path, systemd-quoted with scenarios for portable, packaged, spaces, quotes and backslashes, and percent doubling"
+      ],
+      "modified": [
+        "Dependencies: BlueZ runtime minimum is 5.83 or newer",
+        "Traceability adds FR-030, NFR-009, and UR-009"
+      ],
+      "removed": []
+    }
+  ],
+  "traceability": [
+    {
+      "requirement": "FR-001",
+      "section": "Requirement: Doctor JSON contract and exit-2 stderr; Requirement: GUI doctor results",
+      "verified_by": "Doctor exit contract tests plus GUI rendering tests"
+    },
+    {
+      "requirement": "FR-002",
+      "section": "Requirement: Prebuilt install path",
+      "verified_by": "Install path test plus path inventory"
+    },
+    {
+      "requirement": "FR-003",
+      "section": "Requirement: Unit survives session-mode changes",
+      "verified_by": "Unit text review plus mode-switch behavior"
+    },
+    {
+      "requirement": "FR-004",
+      "section": "Requirement: Optional dependencies degrade, never abort",
+      "verified_by": "Dependency-degradation tests"
+    },
+    {
+      "requirement": "FR-005",
+      "section": "Requirement: BlueZ drop-in printed, written only behind a flag",
+      "verified_by": "Setup output review plus flag-gate test"
+    },
+    {
+      "requirement": "FR-006",
+      "section": "Requirement: Portable release artifact",
+      "verified_by": "Release workflow linkage check"
+    },
+    {
+      "requirement": "FR-007",
+      "section": "Requirement: Documentation and decision record; Requirement: No-terminal bootstrap documentation and pending live verification",
+      "verified_by": "README review plus decision record existence plus pending live checklist"
+    },
+    {
+      "requirement": "UR-001",
+      "section": "All requirements",
+      "verified_by": "Acceptance walkthrough on SteamOS"
+    },
+    {
+      "requirement": "BR-002",
+      "section": "All requirements",
+      "verified_by": "Path inventory: every writable path under `$HOME`"
+    },
+    {
+      "requirement": "BR-003",
+      "section": "Requirement: Doctor JSON contract and exit-2 stderr; Requirement: GUI doctor results",
+      "verified_by": "Doctor exit contract tests plus GUI rendering tests"
+    },
+    {
+      "requirement": "NFR-006",
+      "section": "Dependencies and Requirement: Portable release artifact",
+      "verified_by": "Path inventory plus CI linkage check"
+    },
+    {
+      "requirement": "NFR-009",
+      "section": "Dependencies: BlueZ 5.83 minimum",
+      "verified_by": "Dependency table review"
+    },
+    {
+      "requirement": "FR-030",
+      "section": "Requirement: ExecStart uses the running executable path, systemd-quoted",
+      "verified_by": "ExecStart quoting tests"
+    },
+    {
+      "requirement": "FR-047",
+      "section": "Requirement: Desktop Mode GUI subcommand and session gate",
+      "verified_by": "GUI state-machine tests plus launcher tests"
+    },
+    {
+      "requirement": "FR-048",
+      "section": "Requirement: Bootstrap one-click prebuilt install under $HOME",
+      "verified_by": "Bootstrap hermetic tests plus install.sh failure tests"
+    },
+    {
+      "requirement": "FR-049",
+      "section": "Requirement: GUI setup flow",
+      "verified_by": "GUI flow tests plus JSON apply tests"
+    },
+    {
+      "requirement": "FR-050",
+      "section": "Requirement: Setup JSON CLI contract; Requirement: Doctor JSON contract and exit-2 stderr",
+      "verified_by": "Black-box JSON contract tests"
+    },
+    {
+      "requirement": "FR-051",
+      "section": "Requirement: GUI doctor results",
+      "verified_by": "GUI doctor rendering tests"
+    },
+    {
+      "requirement": "FR-052",
+      "section": "Requirement: BlueZ drop-in guidance and explicit consent",
+      "verified_by": "Consent flow tests plus no-write assertions"
+    },
+    {
+      "requirement": "FR-053",
+      "section": "Requirement: Decky Loader optional and never required",
+      "verified_by": "Optionality review plus flow tests without Decky"
+    },
+    {
+      "requirement": "FR-054",
+      "section": "Requirement: Hermetic test strategy and unverified live checks",
+      "verified_by": "Test-suite review plus unverified checklist"
+    },
+    {
+      "requirement": "FR-055",
+      "section": "Requirement: Release bootstrap assets and launcher ownership",
+      "verified_by": "Release asset validation plus desktop-file-validate"
+    },
+    {
+      "requirement": "UR-002",
+      "section": "Requirement: Doctor JSON contract and exit-2 stderr; Requirement: GUI doctor results",
+      "verified_by": "Doctor exit contract tests plus GUI rendering tests"
+    },
+    {
+      "requirement": "UR-009",
+      "section": "Requirement: ExecStart uses the running executable path, systemd-quoted; Requirement: GUI setup flow",
+      "verified_by": "ExecStart quoting tests plus apply unit-path test"
+    },
+    {
+      "requirement": "UR-014",
+      "section": "Requirements FR-047 to FR-049, FR-053, FR-055",
+      "verified_by": "Desktop Mode GUI and bootstrap acceptance"
+    },
+    {
+      "requirement": "UR-015",
+      "section": "Requirements FR-050 to FR-054",
+      "verified_by": "GUI doctor, JSON contract, and consent acceptance"
+    },
+    {
+      "requirement": "BR-010",
+      "section": "Requirements FR-047 to FR-055",
+      "verified_by": "SC-006 acceptance with deferred live gate"
+    },
+    {
+      "requirement": "NFR-012",
+      "section": "Requirement: Containment, argv-only subprocesses, and no secrets in GUI output",
+      "verified_by": "Path inventory, injection tests, secret-output inspection, elevation review"
+    },
+    {
+      "requirement": "NFR-013",
+      "section": "Requirement: Testable GUI backend seam and honest verification status",
+      "verified_by": "Scripted GUI tests plus unverified checklist review"
+    }
+  ]
+}

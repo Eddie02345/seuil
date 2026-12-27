@@ -1,7 +1,7 @@
 {
   "project_name": "Seuil SteamOS Hardening Sprint",
-  "version": "1.1",
-  "date": "2026-12-18",
+  "version": "1.2",
+  "date": "2026-12-27",
   "status": "draft",
   "requirements": [
     {
@@ -48,6 +48,16 @@
       "id": "BR-005",
       "type": "business",
       "text": "To make handoffs deterministic, the business must prevent ping-pong switching and mid-game audio hijacks driven by silent or spurious streams.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": [],
+      "scenarios": []
+    },
+    {
+      "id": "BR-010",
+      "type": "business",
+      "text": "To remove the terminal barrier for Steam Deck users, the business must deliver a Desktop Mode GUI or one-click launcher that installs and sets up seuil entirely under $HOME with no terminal typing, no rootfs change, and no package manager.",
       "priority": "must",
       "category": null,
       "stakeholder": null,
@@ -122,6 +132,26 @@
       "category": null,
       "stakeholder": "Maintainer",
       "traces_to": ["BR-003"],
+      "scenarios": []
+    },
+    {
+      "id": "UR-014",
+      "type": "user",
+      "text": "The Steam Deck user shall be able to open a Desktop Mode GUI or one-click launcher entry under $HOME, installed by the release bootstrap seuil-setup-bootstrap.desktop or relaunched from ~/.local/share/applications/seuil-setup.desktop, that installs the published prebuilt release and completes setup with no terminal typing, keeping scratch and cache paths under $HOME and refusing the GUI-driven interactive setup and Samsung sign-in phases outside a graphical desktop session while terminal seuil setup stays unchanged.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": "Deck user",
+      "traces_to": ["BR-010"],
+      "scenarios": []
+    },
+    {
+      "id": "UR-015",
+      "type": "user",
+      "text": "The user shall see doctor results in the GUI with pass, info, warn, and fail lines plus next actions, see the exact BlueZ experimental drop-in command and SteamOS allowlist caveat with /etc written only after explicit consent, and complete install, setup, and doctor without Decky Loader installed.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": "Deck user and desktop user",
+      "traces_to": ["BR-010"],
       "scenarios": []
     },
     {
@@ -295,7 +325,7 @@
     {
       "id": "FR-007",
       "type": "functional",
-      "text": "The README SHALL document the Steam Deck install path and the sprint SHALL record the SteamOS install architecture in a numbered decision record under docs/decisions/.",
+      "text": "The README SHALL document the Steam Deck install path including the no-terminal bootstrap instructions (download and rename seuil-setup-bootstrap.desktop, execute it in Desktop Mode, or paste the fallback command), and the sprint SHALL record the SteamOS install architecture in a numbered decision record under docs/decisions/.",
       "priority": "must",
       "category": null,
       "stakeholder": null,
@@ -305,7 +335,7 @@
           "name": "Reader follows the README",
           "given": "a fresh Deck and the README",
           "when": "the reader follows the Steam Deck section",
-          "then": "they reach a doctor-verified running service without leaving $HOME and know first-run setup belongs in Desktop Mode"
+          "then": "they know to download and rename seuil-setup-bootstrap.desktop (or use the single paste fallback), execute it in Desktop Mode, and follow the GUI through install and setup without leaving $HOME AND the live SteamOS verification remains recorded as pending until run on hardware or a SteamOS VM"
         },
         {
           "name": "Decision recorded",
@@ -934,6 +964,375 @@
       ]
     },
     {
+      "id": "FR-047",
+      "type": "functional",
+      "text": "The seuil gui subcommand and its repeat-launch ~/.local/share/applications/seuil-setup.desktop entry SHALL start setup from Desktop Mode with no terminal typing, SHALL write files only under $HOME except the explicitly consented existing flag-gated /etc drop-in path, and SHALL refuse its own GUI-driven setup and sign-in phases and the browser sign-in path outside a graphical desktop session while leaving terminal seuil setup unchanged.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-014"],
+      "scenarios": [
+        {
+          "name": "Repeat launcher starts the GUI",
+          "given": "stock SteamOS Desktop Mode with seuil installed under $HOME and the repeat-launch entry present",
+          "when": "the user opens the Seuil Setup repeat launcher",
+          "then": "the GUI opens at setup and ~/.local/share/applications/seuil-setup.desktop carries Type=Application, Name=, an absolute quoted Exec= path, and Terminal=false AND the user types no commands in a terminal"
+        },
+        {
+          "name": "Repeat launcher self-install under $HOME",
+          "given": "seuil runs from the prebuilt binary in Desktop Mode and the repeat-launch entry is absent",
+          "when": "seuil gui starts",
+          "then": "it writes ~/.local/share/applications/seuil-setup.desktop atomically under $HOME and refreshes the desktop database when update-desktop-database is available AND the repeat-launch entry is distinct from the release bootstrap asset seuil-setup-bootstrap.desktop"
+        },
+        {
+          "name": "Outside a graphical desktop session",
+          "given": "no DISPLAY or WAYLAND_DISPLAY graphical session is available",
+          "when": "seuil gui, its GUI-driven setup or sign-in phases, or the browser sign-in path is invoked",
+          "then": "the GUI or sign-in path refuses with a clear message naming Desktop Mode and exits non-zero AND it writes no config, credential, or unit file AND terminal seuil setup keeps its existing behavior unchanged"
+        },
+        {
+          "name": "Consented drop-in exception",
+          "given": "the user explicitly consents to the BlueZ drop-in through the GUI flow",
+          "when": "the existing --install-bluez-dropin path writes /etc/systemd/system/bluetooth.service.d/override.conf",
+          "then": "that explicitly consented write is the only write outside $HOME and uses no new elevation mechanism"
+        },
+        {
+          "name": "Missing dialog backend",
+          "given": "neither kdialog nor zenity is available in a graphical session",
+          "when": "the GUI starts",
+          "then": "it prints an error naming the missing dialog backend to stderr and exits non-zero"
+        }
+      ]
+    },
+    {
+      "id": "FR-048",
+      "type": "functional",
+      "text": "The release bootstrap desktop entry SHALL install the published prebuilt release artifact under $HOME through install.sh --from-release with SHA-256 checksum verification, remove partial artifacts on failure, invoke no compiler, package manager, or rootfs write, and keep scratch and cache paths resolving under $HOME ($HOME/.cache when XDG_CACHE_HOME is unset or outside $HOME).",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-014", "UR-001"],
+      "scenarios": [
+        {
+          "name": "Fresh Desktop Mode install",
+          "given": "no seuil binary under ~/.local/bin and network access",
+          "when": "the user executes the release bootstrap asset seuil-setup-bootstrap.desktop from Desktop Mode",
+          "then": "the bootstrap downloads the tag-pinned install.sh, sets TMPDIR and its scratch directory under a cache path that resolves under $HOME, and runs install.sh --from-release AND the published release artifact is checksum-verified and installed as an executable at ~/.local/bin/seuil AND no compiler, package manager, steamos-readonly change, or rootfs write runs AND on success the bootstrap starts ~/.local/bin/seuil gui"
+        },
+        {
+          "name": "Cache outside $HOME falls back",
+          "given": "XDG_CACHE_HOME is unset or points outside $HOME",
+          "when": "the bootstrap or GUI resolves its cache directory",
+          "then": "it uses $HOME/.cache and writes no path outside $HOME"
+        },
+        {
+          "name": "Checksum mismatch or download failure",
+          "given": "the release URL is unreachable or the SHA-256 checksum does not match",
+          "when": "the bootstrap runs",
+          "then": "it shows the failure in a dialog and exits non-zero AND no partial executable remains in ~/.local/bin and temporary files are removed"
+        },
+        {
+          "name": "Missing bootstrap tool",
+          "given": "one of curl, tar, sha256sum, install, or mktemp is absent",
+          "when": "the bootstrap runs",
+          "then": "it names the missing tool and exits non-zero without changing anything outside $HOME"
+        },
+        {
+          "name": "Scratch stays under $HOME",
+          "given": "a hermetic bootstrap run with fake HOME, a recording TMPDIR, and an XDG_CACHE_HOME set outside the fake $HOME",
+          "when": "the bootstrap creates its download and staging directories",
+          "then": "every created path lies under the fake $HOME and no predictable /tmp path is used"
+        }
+      ]
+    },
+    {
+      "id": "FR-049",
+      "type": "functional",
+      "text": "The GUI setup flow SHALL drive account enrollment and sign-in handoff with browser open and pasted callback fallback, list paired phone and Buds devices for selection with distinct addresses that appear in the paired device list, write config.toml atomically with mode 0600 in a 0700 directory, install, reload, enable, and restart the user unit through the existing user-systemd path using the running executable path, and show redacted errors.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-014", "UR-006"],
+      "scenarios": [
+        {
+          "name": "Enrollment with browser handoff",
+          "given": "no valid credentials exist",
+          "when": "the GUI starts enrollment",
+          "then": "the browser opens for Samsung sign-in and the GUI explains the browser window AND when the browser asks to open Seuil Auth Callback the callback continues automatically over the existing socket"
+        },
+        {
+          "name": "Pasted callback URL fallback",
+          "given": "enrollment is waiting for the callback and the browser does not hand off the custom scheme",
+          "when": "the GUI prompts for the callback URL and the user pastes the console URL or line",
+          "then": "the existing normalization strips quotes and extracts the ms-app:// URL AND the pasted URL is not logged or persisted and the flow continues to enrollment"
+        },
+        {
+          "name": "Enrollment timeout or cancellation",
+          "given": "enrollment times out or the user cancels",
+          "when": "the GUI reads the child's terminal failed event with code timeout, cancel, or error and the non-zero exit",
+          "then": "the child is terminated when still running and the temporary handler and socket are removed through existing cleanup AND the GUI offers Retry or Cancel"
+        },
+        {
+          "name": "Paired device selection with roles",
+          "given": "paired devices include a phone and Buds with distinct addresses",
+          "when": "the GUI lists them for selection",
+          "then": "each device is shown with its role and address, the first phone and first Buds are offered, and both addresses appear in the paired device list before apply"
+        },
+        {
+          "name": "Same device selected twice",
+          "given": "the user selects the same address for both phone and Buds",
+          "when": "the GUI validates the selection",
+          "then": "it rejects the selection, re-prompts, and writes no config file"
+        },
+        {
+          "name": "Address absent from the paired device list",
+          "given": "a selected phone or Buds address does not appear in the paired device list",
+          "when": "the GUI pre-checks the selection before apply",
+          "then": "it rejects the selection, re-prompts, and writes no config file"
+        },
+        {
+          "name": "No paired devices",
+          "given": "the paired device list is empty",
+          "when": "the GUI requests devices",
+          "then": "it shows pairing guidance for KDE Bluetooth settings or bluetoothctl and offers Refresh without writing config"
+        },
+        {
+          "name": "Apply writes config and starts the unit",
+          "given": "valid credentials and distinct phone and Buds addresses",
+          "when": "the user applies setup",
+          "then": "~/.config/seuil/config.toml is written atomically with mode 0600 inside a mode 0700 directory AND ~/.config/systemd/user/seuil.service is written through the existing user-systemd path using the running executable path AND systemctl --user daemon-reload, enable, and restart run in the existing order AND the result shows the config path, unit path, service status, drop-in copy path, and guidance text"
+        },
+        {
+          "name": "Redacted errors and intact previous files",
+          "given": "enrollment or apply fails, for example systemctl --user returns non-zero",
+          "when": "the GUI displays the error",
+          "then": "the message names the failing action or command without account keys, tokens, secrets, or callback URLs AND previous config and credential files remain intact because writes are atomic"
+        }
+      ]
+    },
+    {
+      "id": "FR-050",
+      "type": "functional",
+      "text": "seuil setup SHALL provide non-interactive JSON modes --devices --json, --enroll [--reauth] --json, and --apply --phone <MAC> --buds <MAC> [--adapter <name>] [--install-bluez-dropin] --json, and seuil doctor SHALL provide --json, with a stable documented schema; enrollment failures emit a terminal failed event with a defined code and exit non-zero; seuil doctor --json SHALL preserve exit codes 0, 1, and 2 with a defined exit-2 stderr contract; existing interactive seuil setup and plain seuil doctor behavior SHALL remain unchanged.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-014", "UR-015", "UR-002"],
+      "scenarios": [
+        {
+          "name": "Devices JSON object",
+          "given": "paired BlueZ devices exist",
+          "when": "the GUI or a caller runs seuil setup --devices --json",
+          "then": "stdout is one JSON object with adapter and a devices array of address, name, and role (phone, buds, or device)"
+        },
+        {
+          "name": "Empty device list",
+          "given": "no paired devices exist",
+          "when": "the caller runs seuil setup --devices --json",
+          "then": "the command exits 0 with an empty devices array and the GUI shows pairing guidance"
+        },
+        {
+          "name": "BlueZ failure in devices JSON",
+          "given": "BlueZ is unreachable",
+          "when": "the caller runs seuil setup --devices --json",
+          "then": "the command exits non-zero with a redacted message on stderr and no secret fields"
+        },
+        {
+          "name": "Enrollment event stream",
+          "given": "credentials are absent or --reauth is passed",
+          "when": "the caller runs seuil setup --enroll [--reauth] --json",
+          "then": "stdout carries newline-delimited JSON events browser_started, waiting_callback, and enrolled AND a callback URL supplied as one line on stdin follows the existing callback normalization AND tokens, account keys, secrets, and callback URLs never appear in events"
+        },
+        {
+          "name": "Enrollment failure, timeout, or cancel contract",
+          "given": "enrollment fails, times out, or the user cancels or the input stream closes",
+          "when": "the caller runs seuil setup --enroll [--reauth] --json",
+          "then": "stdout ends with a newline-delimited JSON event {\"event\":\"failed\",\"code\":\"timeout|cancel|error\",\"message\":\"<redacted>\"} where the code distinguishes timeout, user cancellation, and other failure AND stderr carries the same redacted message with no secret fields and the command exits non-zero AND the GUI treats a non-zero exit without a terminal event as a stream failure requiring Retry or Cancel"
+        },
+        {
+          "name": "Apply JSON result and validation",
+          "given": "valid credentials and two distinct parsed MAC addresses",
+          "when": "the caller runs seuil setup --apply --phone <MAC> --buds <MAC> [--adapter <name>] --json",
+          "then": "stdout is a JSON result with config path, unit path, service status, drop-in copy path, guidance text, and the exact privileged command AND malformed MACs, identical phone and Buds addresses, missing credentials, or either address absent from the paired device list exit non-zero with a redacted error and modify no files"
+        },
+        {
+          "name": "Drop-in flag gate in apply JSON",
+          "given": "--apply --json runs without --install-bluez-dropin",
+          "when": "the apply executes",
+          "then": "no sudo command is invoked and nothing is written under /etc AND with --install-bluez-dropin the existing flag-gated privileged path runs unchanged"
+        },
+        {
+          "name": "Doctor JSON and exit codes",
+          "given": "doctor checks in all-pass, blocking-failure, and internal-error states",
+          "when": "the caller runs seuil doctor --json",
+          "then": "for exit 0 and 1 stdout is a JSON array of objects with blocking, name, status (pass, info, warn, or fail), and detail, and the exit code matches the existing contract AND for an internal error stdout is empty, stderr carries one redacted internal-error line naming the failing subsystem, and the exit code is 2"
+        },
+        {
+          "name": "Existing CLI behavior unchanged",
+          "given": "seuil setup runs without the new JSON flags, including headlessly with credentials present, or seuil doctor runs without --json",
+          "when": "each command runs",
+          "then": "interactive setup prompts, the headless terminal seuil setup path, and plain doctor one-line output remain unchanged"
+        }
+      ]
+    },
+    {
+      "id": "FR-051",
+      "type": "functional",
+      "text": "The GUI SHALL run seuil doctor and display one line per check with pass, info, warn, and fail markers plus the printed next action, SHALL render info lines as informational without a failure status, and SHALL interpret exit codes 0 as pass, 1 as blocking failure, and 2 as internal error using the defined exit-2 stderr line.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-015", "UR-002"],
+      "scenarios": [
+        {
+          "name": "Doctor passes in the GUI",
+          "given": "seuil doctor --json returns 0 with pass and info checks only",
+          "when": "the user chooses Run doctor",
+          "then": "a scrollable dialog shows one line per check with pass and info markers and a pass status AND the GUI offers Run doctor again and Back"
+        },
+        {
+          "name": "Info lines rendered",
+          "given": "doctor returns info status lines such as the advisory experimental or steamos lines",
+          "when": "the GUI renders the result",
+          "then": "each info line shows an info marker and its detail without a failure status and does not change the pass interpretation"
+        },
+        {
+          "name": "Blocking failure in the GUI",
+          "given": "doctor has at least one blocking failure and exits 1",
+          "when": "the GUI renders the result",
+          "then": "failing lines show fail markers with their printed next actions and the status is blocking failure"
+        },
+        {
+          "name": "Internal error in the GUI",
+          "given": "seuil doctor --json exits 2 with empty stdout and one redacted internal-error line on stderr",
+          "when": "the GUI renders the result",
+          "then": "it shows the stderr internal-error line naming the failing subsystem as an internal error and never reports pass"
+        }
+      ]
+    },
+    {
+      "id": "FR-052",
+      "type": "functional",
+      "text": "The GUI SHALL show the existing BlueZ experimental drop-in guidance including the override content, exact privileged commands, and the SteamOS /etc allowlist caveat, SHALL write /etc only after explicit user consent through the existing flag-gated --install-bluez-dropin path with no new elevation mechanism, and SHALL write nothing under /etc by default.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-015", "UR-001"],
+      "scenarios": [
+        {
+          "name": "Default shows guidance and writes nothing",
+          "given": "the user completes GUI setup without opting in to the drop-in",
+          "when": "the GUI shows the returned BlueZ guidance",
+          "then": "it displays the override content, the exact privileged commands, and the SteamOS /etc allowlist caveat AND nothing is written under /etc, no sudo runs, and no new elevation mechanism is used"
+        },
+        {
+          "name": "Explicit consent runs the existing flag path",
+          "given": "the user confirms a dialog naming /etc/systemd/system/bluetooth.service.d/override.conf and explaining that sudo asks for the admin password and restarts Bluetooth",
+          "when": "consent is given",
+          "then": "the existing --install-bluez-dropin flag path runs unchanged through the existing sudo prompt with no pkexec, polkit rule, or GUI password capture AND a later doctor run displays the advisory experimental line"
+        },
+        {
+          "name": "Consent declined",
+          "given": "the user declines the drop-in dialog",
+          "when": "the dialog closes",
+          "then": "nothing is written under /etc and the completed setup remains intact"
+        },
+        {
+          "name": "Privileged write fails",
+          "given": "consent is given and the privileged command fails, for example sudo denied",
+          "when": "the GUI handles the failure",
+          "then": "it shows the existing error naming the failed command and states that nothing was written under /etc AND doctor remains available"
+        }
+      ]
+    },
+    {
+      "id": "FR-053",
+      "type": "functional",
+      "text": "Install, setup, and doctor SHALL NOT require Decky Loader; Decky Loader absence SHALL never block install, setup, or doctor, and any Decky plugin SHALL remain optional and outside build scope.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-014", "UR-001"],
+      "scenarios": [
+        {
+          "name": "Decky absent",
+          "given": "Decky Loader is not installed on the Deck",
+          "when": "the user installs, runs GUI setup, and runs doctor from Desktop Mode with the hermetic doctor check set",
+          "then": "every step completes with no Decky requirement and the GUI renders the hermetic doctor check-set results without Decky; the live doctor pass with phone and Buds stays deferred to the pre-merge or live SteamOS gate"
+        },
+        {
+          "name": "No required Decky path",
+          "given": "the release assets, install path, and documentation",
+          "when": "they are inspected",
+          "then": "no Decky installation or root Decky dependency appears as a required path AND any Decky plugin is described only as optional and out of build scope, limited to install, service status and control, and config edits that need no browser sign-in"
+        }
+      ]
+    },
+    {
+      "id": "FR-054",
+      "type": "functional",
+      "text": "The sprint SHALL cover the JSON CLI contract, GUI state machine, launcher entries, and bootstrap scratch behavior with hermetic automated tests, and SHALL record pending live SteamOS checks as unverified without claiming physical Steam Deck hardware verification.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-015", "UR-007"],
+      "scenarios": [
+        {
+          "name": "Contract and GUI tests exist",
+          "given": "the implementation complete",
+          "when": "the test suite runs",
+          "then": "it covers devices, enroll, apply, and doctor JSON schemas including the enrollment failed event, exit-2 stderr line, and info status, config mode 0600 in a 0700 directory, paired-list validation, no sudo without the drop-in flag, doctor exit codes 0, 1, and 2, scripted GUI state-machine responses, desktop-file-validate on both seuil-setup-bootstrap.desktop and the repeat launcher, and hermetic bootstrap failure and $HOME scratch paths"
+        },
+        {
+          "name": "Pending live checks recorded unverified",
+          "given": "no physical Steam Deck or SteamOS VM run in this sprint",
+          "when": "acceptance records, the README, or reports are read",
+          "then": "current-image kdialog/zenity presence, Flatpak browser custom-scheme handoff, /etc allowlist coverage, the physical Deck Desktop Mode walkthrough, and the live doctor pass with phone and Buds are listed as unverified pending live checks deferred to the pre-merge or live SteamOS gate AND no document or report claims physical Steam Deck hardware verification"
+        },
+        {
+          "name": "Missing coverage",
+          "given": "a JSON contract or GUI state boundary with no citing test",
+          "when": "the coverage review runs",
+          "then": "acceptance fails naming the uncovered boundary"
+        }
+      ]
+    },
+    {
+      "id": "FR-055",
+      "type": "functional",
+      "text": "The release pipeline SHALL publish the bootstrap desktop entry seuil-setup-bootstrap.desktop and install.sh beside the prebuilt tarball and .sha256 sidecar pinned to the release tag; the bootstrap entry SHALL download install.sh, run install.sh --from-release under $HOME, and start ~/.local/bin/seuil gui, while seuil gui owns the repeat-launch ~/.local/share/applications/seuil-setup.desktop entry.",
+      "priority": "must",
+      "category": null,
+      "stakeholder": null,
+      "traces_to": ["UR-014", "UR-001"],
+      "scenarios": [
+        {
+          "name": "Release publishes bootstrap assets",
+          "given": "a tagged release",
+          "when": "the release assets are inspected and validated",
+          "then": "the tarball, .sha256 sidecar, install.sh, and seuil-setup-bootstrap.desktop are published together AND the bootstrap entry pins the release tag rather than a moving branch and passes desktop-file-validate AND install.sh passes bash -n"
+        },
+        {
+          "name": "Fresh Deck bootstrap flow",
+          "given": "a fresh Deck with no seuil binary under ~/.local/bin",
+          "when": "the user downloads seuil-setup-bootstrap.desktop and executes it in Desktop Mode",
+          "then": "it creates scratch under a cache path resolving under $HOME, downloads the tag-pinned install.sh, runs install.sh --from-release with TMPDIR under $HOME, and on success executes ~/.local/bin/seuil gui AND on failure it shows a dialog with the failing stage and exits non-zero with no partial binary"
+        },
+        {
+          "name": "Bootstrap and repeat launcher names are distinct",
+          "given": "the release bootstrap asset and an installed repeat launcher",
+          "when": "their names and paths are compared",
+          "then": "the bootstrap asset is seuil-setup-bootstrap.desktop and the repeat launcher is ~/.local/share/applications/seuil-setup.desktop written by seuil gui"
+        },
+        {
+          "name": "Browser download rename guidance",
+          "given": "a browser saves the downloaded asset as seuil-setup-bootstrap.desktop.download",
+          "when": "the user follows the no-terminal bootstrap instructions",
+          "then": "the rename back to seuil-setup-bootstrap.desktop is a documented file-manager action requiring no terminal typing"
+        }
+      ]
+    },
+    {
       "id": "NFR-001",
       "type": "nonfunctional",
       "text": "The media monitor SHALL settle an idle-to-active change within 1 s of the underlying stream change at default settings; stop transitions SHALL settle no later than stop_hold_ms (default 800 ms) plus one poll interval after the underlying stop.",
@@ -1002,6 +1401,58 @@
       "stakeholder": null,
       "traces_to": ["UR-007"],
       "scenarios": []
+    },
+    {
+      "id": "NFR-012",
+      "type": "nonfunctional",
+      "text": "The GUI and bootstrap SHALL write only under $HOME except the explicitly consented existing flag-gated /etc drop-in path, SHALL resolve cache and scratch paths under $HOME (falling back to $HOME/.cache when XDG_CACHE_HOME is unset or outside $HOME), SHALL add no elevation mechanism (no pkexec or polkit rule), SHALL invoke dialog and tool subprocesses with argument vectors and no shell interpolation, and SHALL keep account keys, tokens, callback URLs, and credentials out of dialogs, JSON events, and logs.",
+      "priority": "must",
+      "category": "security",
+      "stakeholder": null,
+      "traces_to": ["BR-010", "BR-004", "FR-050", "FR-052"],
+      "scenarios": [
+        {
+          "name": "Default writes stay under $HOME",
+          "given": "a default GUI install and setup run with no drop-in consent, including XDG_CACHE_HOME unset or pointing outside $HOME",
+          "when": "the written path set is inventoried",
+          "then": "every written path is under $HOME, with cache falling back to $HOME/.cache AND no rootfs write, steamos-readonly disable, package manager command, pkexec, or polkit rule is used"
+        },
+        {
+          "name": "Hostile device name cannot inject commands",
+          "given": "a paired device name or error text containing shell metacharacters",
+          "when": "the GUI invokes kdialog, zenity, or seuil",
+          "then": "the text is passed as argument-vector data with no shell parsing and cannot add options or commands"
+        },
+        {
+          "name": "No secret material in GUI outputs",
+          "given": "enrollment, apply, doctor JSON, dialogs, and logs from a full GUI flow",
+          "when": "their output is inspected",
+          "then": "no account key, token, credential, or callback URL appears"
+        }
+      ]
+    },
+    {
+      "id": "NFR-013",
+      "type": "nonfunctional",
+      "text": "The GUI state machine SHALL be separable from dialog execution behind a testable backend seam, and no requirement, test, or document SHALL claim physical Steam Deck hardware verification; pending live SteamOS checks SHALL remain recorded as unverified until executed on hardware or a SteamOS VM.",
+      "priority": "must",
+      "category": "maintainability",
+      "stakeholder": null,
+      "traces_to": ["BR-010", "FR-054"],
+      "scenarios": [
+        {
+          "name": "GUI logic testable without a display",
+          "given": "a stubbed dialog backend with scripted responses",
+          "when": "tests drive enrollment events, paste fallback, duplicate device rejection, apply error, doctor pass and fail, and drop-in consent",
+          "then": "each path is asserted deterministically without a real display or physical hardware"
+        },
+        {
+          "name": "No false hardware verification claim",
+          "given": "no physical Steam Deck or SteamOS VM run",
+          "when": "a report or acceptance record claims SteamOS hardware verification",
+          "then": "acceptance fails citing the missing live hardware evidence"
+        }
+      ]
     }
   ],
   "traceability": [
@@ -1036,7 +1487,21 @@
     { "requirement_id": "NFR-004", "traces_to": ["FR-009", "FR-023", "BR-001"], "verified_by": "restart recovery test with capped backoff" },
     { "requirement_id": "NFR-005", "traces_to": ["UR-002", "BR-003"], "verified_by": "doctor output and exit-code tests" },
     { "requirement_id": "NFR-006", "traces_to": ["BR-002"], "verified_by": "path inventory, setup path tests, plus CI linkage check" },
-    { "requirement_id": "NFR-007", "traces_to": ["UR-007", "BR-003"], "verified_by": "clippy gate exit code" }
+    { "requirement_id": "NFR-007", "traces_to": ["UR-007", "BR-003"], "verified_by": "clippy gate exit code" },
+    { "requirement_id": "BR-010", "traces_to": [], "verified_by": "hermetic GUI, JSON contract, bootstrap, and doctor check-set tests (FR-054); Desktop Mode walkthrough and live doctor pass deferred to the pre-merge or live SteamOS gate" },
+    { "requirement_id": "UR-014", "traces_to": ["BR-010"], "verified_by": "Desktop Mode GUI and launcher acceptance tests" },
+    { "requirement_id": "UR-015", "traces_to": ["BR-010"], "verified_by": "GUI doctor, BlueZ guidance, and Decky-absent tests" },
+    { "requirement_id": "FR-047", "traces_to": ["UR-014", "BR-010"], "verified_by": "GUI session gate and launcher entry tests" },
+    { "requirement_id": "FR-048", "traces_to": ["UR-014", "UR-001", "BR-010", "BR-002"], "verified_by": "hermetic bootstrap test plus path inventory" },
+    { "requirement_id": "FR-049", "traces_to": ["UR-014", "UR-006", "BR-010", "BR-004"], "verified_by": "scripted GUI flow and setup apply tests" },
+    { "requirement_id": "FR-050", "traces_to": ["UR-014", "UR-015", "UR-002", "BR-010", "BR-003"], "verified_by": "JSON CLI schema and exit-code tests" },
+    { "requirement_id": "FR-051", "traces_to": ["UR-015", "UR-002", "BR-010", "BR-003"], "verified_by": "GUI doctor rendering tests plus NFR-005" },
+    { "requirement_id": "FR-052", "traces_to": ["UR-015", "UR-001", "BR-010", "BR-002"], "verified_by": "drop-in default no-write and consent handoff tests" },
+    { "requirement_id": "FR-053", "traces_to": ["UR-014", "UR-001", "BR-010", "BR-002"], "verified_by": "Decky-absent acceptance run and release asset review" },
+    { "requirement_id": "FR-054", "traces_to": ["UR-015", "UR-007", "BR-010", "BR-003"], "verified_by": "hermetic test suite plus unverified checklist review" },
+    { "requirement_id": "FR-055", "traces_to": ["UR-014", "UR-001", "BR-010", "BR-002"], "verified_by": "release asset review, desktop-file-validate, bash -n, and hermetic bootstrap test" },
+    { "requirement_id": "NFR-012", "traces_to": ["BR-010", "BR-004", "FR-050", "FR-052"], "verified_by": "path inventory, injection tests, secret-output inspection, and elevation review" },
+    { "requirement_id": "NFR-013", "traces_to": ["BR-010", "FR-054"], "verified_by": "scripted GUI tests plus unverified checklist review" }
   ],
   "out_of_scope": [
     { "item": "Executing the live phone acceptance gate", "reason": "No phone or Buds attached this sprint; decision 001 keeps it the pre-merge criterion", "deferred_to": "pre-merge live gate" },
@@ -1045,7 +1510,10 @@
     { "item": "musl static release target", "reason": "Settled on a gnu build with an old glibc baseline", "deferred_to": "deferred" },
     { "item": "docs/PROTOCOL_SPEC.md quality overhaul (normative ids, marker vocabulary, remaining internal contradictions)", "reason": "The user adopted only the transport-split and audio-anchor corrections this sprint (DECISIONS.md); the remaining quality findings stay deferred", "deferred_to": "separate documentation pass" },
     { "item": "Building from source on the Deck", "reason": "The immutable rootfs has no toolchain and wipes pacman installs on update", "deferred_to": "prebuilt path covers it" },
-    { "item": "Phone-side protocol changes", "reason": "The protocol is Samsung's; only the Linux peer changes", "deferred_to": "never" }
+    { "item": "Phone-side protocol changes", "reason": "The protocol is Samsung's; only the Linux peer changes", "deferred_to": "never" },
+    { "item": "Decky Loader plugin in build scope", "reason": "Decky requires root installation and a system service, conflicting with the no-root $HOME-only rule; optional only and never required", "deferred_to": "deferred, out of build scope" },
+    { "item": "Interactive setup or Samsung sign-in in Gaming Mode", "reason": "Needs a desktop browser and stays in Desktop Mode; the GUI refuses outside a graphical desktop session", "deferred_to": "never (by design)" },
+    { "item": "Physical Steam Deck hardware verification and live doctor pass", "reason": "No phone, Buds, physical Steam Deck, or SteamOS VM run in this sprint; the live doctor pass and Deck walkthrough stay marked unverified", "deferred_to": "pre-merge or pending live SteamOS gate" }
   ],
   "open_questions": []
 }

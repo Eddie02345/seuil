@@ -286,7 +286,82 @@ SteamOS keeps `/` read-only and replaces it on every OS update, so do not build
 Seuil on the Deck. Install the prebuilt artifact into `$HOME`, run setup in
 Desktop Mode, and verify with `seuil doctor`.
 
-### Install the prebuilt binary
+The default path uses the release bootstrap entry and the Desktop Mode GUI and
+needs no terminal typing. Every default write stays under `$HOME`; the optional
+BlueZ drop-in is the only possible write outside `$HOME`, after explicit
+consent.
+
+### Install and set up without a terminal (Desktop Mode)
+
+A fresh Deck has no browser in the image and needs one GUI browser install
+first: click the Firefox panel icon or open Discover and install Firefox
+(Flatpak) from there. This is a GUI step outside Seuil.
+
+1. Switch to Desktop Mode: Steam button > Power > Switch to Desktop.
+2. Open the browser and download `seuil-setup-bootstrap.desktop` from the
+   GitHub release page. Browsers may save it as
+   `seuil-setup-bootstrap.desktop.download`; in Dolphin, rename it back to
+   `seuil-setup-bootstrap.desktop`.
+3. Double-click `seuil-setup-bootstrap.desktop` in Dolphin and choose Execute
+   in the KDE prompt. The entry runs a fixed script with no terminal window: it
+   creates scratch under `$HOME/.cache` (or `XDG_CACHE_HOME` when it is set
+   inside `$HOME`), downloads the same tag's `install.sh`, runs
+   `install.sh --from-release` with `TMPDIR` under `$HOME`, verifies the
+   artifact checksum, installs `$HOME/.local/bin/seuil`, and starts
+   `seuil gui`.
+4. Follow the dialogs. `seuil gui` uses `kdialog` and falls back to `zenity`
+   when `kdialog` is absent:
+   - **Enrollment:** sign in to the Samsung account in the browser. If the
+     browser does not hand the `ms-app://` callback back automatically, copy
+     the URL or console line and paste it into the dialog; surrounding quotes
+     are fine. Flatpak browsers are unverified for the `ms-app://` handoff, so
+     the paste path covers that case.
+   - **Device selection:** pick the paired phone and Buds from the BlueZ list.
+     Pair both devices first in KDE Bluetooth settings or with `bluetoothctl`.
+     An empty list shows pairing guidance and a Refresh action.
+   - **Apply:** write the config and user unit and run `systemctl --user
+     daemon-reload`, `enable`, and `restart`.
+   - **BlueZ guidance and consent:** see the drop-in section below.
+   - **Doctor:** run the checks and show the results in the dialog.
+
+The default install writes only under `$HOME`:
+
+| Path | Contents |
+|---|---|
+| `~/.local/bin/seuil` | prebuilt binary with GUI and JSON modes |
+| `~/.config/seuil/config.toml` | phone and Buds addresses, mode 0600 |
+| `~/.config/seuil/credentials.json`, `credentials.key` | encrypted Samsung account enrollment |
+| `~/.config/seuil/bluetooth-override.conf` | drop-in content copy for the privileged command |
+| `~/.config/systemd/user/seuil.service` | user unit, enabled and restarted |
+| `~/.local/share/applications/seuil-setup.desktop` | repeat launcher, written by `seuil gui` |
+| `$HOME/.cache/seuil/` (or resolved cache) | scratch, dialog text, result files, and bootstrap error log |
+
+The unit has no `graphical-session` dependency and orders only against user
+targets, so it stays active when you switch between Gaming Mode and Desktop
+Mode, and it starts on a pure Gaming Mode boot.
+
+On the first GUI start, `seuil gui` writes the repeat launcher
+`~/.local/share/applications/seuil-setup.desktop` (Seuil Setup in the KDE
+application launcher). Use it to open the same GUI later; it is a separate
+file from the downloaded `seuil-setup-bootstrap.desktop`.
+
+If the bootstrap cannot download, verify, or install the release, it shows a
+`kdialog --error` dialog naming the failing stage and exits non-zero with no
+partial binary. When `kdialog` is absent it tries `zenity --error`. When
+neither `kdialog` nor `zenity` exists, it appends one redacted line naming the
+failing stage to `$HOME/.cache/seuil/bootstrap-error.log` (mode 0600) instead.
+
+### Single paste fallback
+
+If the desktop entry is blocked or will not run, open Konsole and paste this
+one command. It keeps the script, scratch, and install under `$HOME` and
+starts the GUI; replace `v1.0.1` with the release tag you want:
+
+```sh
+mkdir -p "$HOME/.cache" && curl -fL https://github.com/Eddie02345/seuil/releases/download/v1.0.1/install.sh -o "$HOME/.cache/seuil-install.sh" && TMPDIR="$HOME/.cache" SEUIL_VERSION=v1.0.1 bash "$HOME/.cache/seuil-install.sh" --from-release && "$HOME/.local/bin/seuil" gui
+```
+
+### Alternative: install and set up from a terminal
 
 1. Switch to Desktop Mode: Steam button > Power > Switch to Desktop.
 2. Download the installer and the current release artifact:
@@ -318,26 +393,32 @@ source. Do not disable the read-only root to install them: updates wipe it.
 ```
 
 Setup belongs in Desktop Mode because sign-in opens a browser and the daemon
-needs your user session. It writes:
+needs your user session. It writes the same config, credentials, and user unit
+listed above.
 
-| Path | Contents |
-|---|---|
-| `~/.config/seuil/config.toml` | phone and Buds addresses |
-| `~/.config/seuil/credentials.json`, `credentials.key` | encrypted Samsung account enrollment |
-| `~/.config/systemd/user/seuil.service` | user unit, enabled and started |
+Setup prints an optional BlueZ experimental drop-in and copies its content to
+`~/.config/seuil/bluetooth-override.conf`, but writes nothing under `/etc` and
+runs no `sudo` unless you pass `--install-bluez-dropin`. BlueZ experimental
+mode (`-E` or `--experimental`) is required for the extended advertising and
+scan-response carriers; without it the 22-byte base-payload fallback remains
+valid.
 
-The unit has no `graphical-session` dependency and orders only against user
-targets, so it stays active when you switch between Gaming Mode and Desktop
-Mode, and it starts on a pure Gaming Mode boot.
+In the GUI, the BlueZ guidance screen shows the override content and the exact
+privileged commands. Choosing to install it opens a consent dialog that names
+`/etc/systemd/system/bluetooth.service.d/override.conf` and explains that
+`sudo` asks for the admin password and restarts Bluetooth. On confirmation the
+GUI runs the existing `seuil setup --apply ... --install-bluez-dropin` path in
+a terminal window so `sudo` has its prompt; the GUI does not capture or store
+the password. Declining writes nothing under `/etc`. On failure the dialog
+names the failed command, and doctor remains available.
 
-Setup prints an optional BlueZ experimental drop-in but writes nothing under
-`/etc` unless you pass `--install-bluez-dropin`. BlueZ experimental mode (`-E`
-or `--experimental`) is required for the extended advertising and scan-response
-carriers; without it the 22-byte base-payload fallback remains valid. If you
-install the drop-in, SteamOS 3.6 and newer keep `/etc` files only when they are
-in its migration allowlist, so add an entry such as
+SteamOS 3.6 and newer keep `/etc` files only when they are in its migration
+allowlist, so add an entry such as
 `systemd/system/bluetooth.service.d/override.conf` to
-`/etc/atomic-update.conf.d/` or the override is dropped on the next OS update.
+`/etc/atomic-update.conf.d/` (for example
+`/etc/atomic-update.conf.d/seuil-bluez.conf`) or the override is dropped on the
+next OS update. Whether the default keep list already covers this path is
+unverified on current images.
 
 ### Verify with doctor
 
@@ -358,15 +439,46 @@ legacy limits. When the daemon's CoC channel is active, the `coc-psm` check
 reports pass with an active-channel note and skips the second connect probe; it
 fails only when no channel is active and the connect probe fails.
 
+The GUI doctor runs the same checks through `seuil doctor --json` and displays
+pass, info, warn, and fail lines with the next action, keeping exit codes 0, 1,
+and 2 (exit 2 means doctor failed internally and leaves stdout empty with one
+redacted stderr line).
+
+### CLI and JSON surfaces
+
+- `seuil gui`: Desktop Mode dialog wizard. Refuses to run without a graphical
+  session and writes `~/.local/share/applications/seuil-setup.desktop` on
+  first start.
+- `seuil setup --devices --json`: paired BlueZ devices for phone and Buds
+  selection.
+- `seuil setup --enroll [--reauth] --json`: newline-delimited enrollment events
+  on stdout.
+- `seuil setup --apply --phone <MAC> --buds <MAC> [--adapter <name>] [--install-bluez-dropin] --json`:
+  validates before writing, writes config and unit, restarts the user unit, and
+  returns the paths and BlueZ guidance.
+- `seuil doctor --json`: JSON array of checks with status and detail.
+
+Plain `seuil setup` and `seuil doctor` keep their existing terminal behavior
+and output.
+
+Decky Loader is optional and not required for install, setup, or doctor. Seuil
+does not depend on it and ships no Decky plugin.
+
+No physical Steam Deck hardware verification is claimed for this path. The
+pending live checks on a current SteamOS image are listed in
+[`docs/VERIFICATION.md`](docs/VERIFICATION.md).
+
 ## Usage
 
 ```
 seuil                 # run the daemon (systemd does this at login)
+seuil gui             # Desktop Mode dialog setup wizard
 seuil setup           # interactive setup
 seuil setup --reauth  # re-enroll the Samsung account
 seuil setup --bt-address XX:XX:XX:XX:XX:XX   # override adapter MAC detection
 seuil setup --install-bluez-dropin   # also install the optional /etc drop-in
 seuil doctor          # check dependencies and state; exit 0/1/2
+seuil doctor --json   # same checks as a JSON array
 seuil --phone AA:BB:CC:DD:EE:FF --buds 11:22:33:44:55:66   # flags override config
 seuil --auth-login    # enroll or re-enroll the account
 seuil --debug         # verbose logs

@@ -17,6 +17,7 @@ pub use credentials::{Credentials, data_path as credentials_path};
 use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +48,81 @@ const DEVICE_MODEL: &str = "PC";
 const DEVICE_OS_VERSION: &str = "11";
 const COUNTRY_CODE: &str = "fr";
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// Test-only callback timeout override; `None` keeps the fixed 900 s constant.
+#[cfg(test)]
+static TEST_CALLBACK_TIMEOUT: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+
+/// Overrides the callback wait timeout for tests. [FR-050]
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn set_test_callback_timeout(timeout: Duration) {
+    *TEST_CALLBACK_TIMEOUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(timeout);
+}
+
+/// Restores the production callback timeout after a test override. [FR-050]
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn clear_test_callback_timeout() {
+    *TEST_CALLBACK_TIMEOUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+fn callback_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(timeout) = *TEST_CALLBACK_TIMEOUT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        return timeout;
+    }
+    CALLBACK_TIMEOUT
+}
+
+/// When set, human progress text is suppressed and enrollment emits NDJSON
+/// progress events on stdout instead. [FR-050]
+static JSON_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables JSON enrollment output for this process.
+pub fn set_json_output(enabled: bool) {
+    JSON_OUTPUT.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) fn json_output_enabled() -> bool {
+    JSON_OUTPUT.load(Ordering::SeqCst)
+}
+
+fn emit_progress_event(event: &str) {
+    if !json_output_enabled() {
+        return;
+    }
+    use std::io::Write as _;
+    let line = serde_json::json!({ "event": event }).to_string();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// Classifies an enrollment failure into the terminal `failed` event code.
+/// [FR-050]
+pub fn enrollment_failure_code(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if let Some(auth_error) = cause.downcast_ref::<AuthError>()
+            && let AuthError::Protocol(message) = auth_error
+        {
+            if message.contains("timed out") {
+                return "timeout";
+            }
+            if message.contains("input closed") || message.contains("cancelled") {
+                return "cancel";
+            }
+        }
+    }
+    "error"
+}
 
 /// Resolves the machine's display name (`device_name` from `config.toml`,
 /// `PRETTY_HOSTNAME` from `/etc/machine-info`, or the system hostname from
@@ -332,7 +408,9 @@ impl SamsungOAuth {
     }
 
     pub async fn interactive_login(&self, sign_in_uri: &str) -> Result<AuthCallback> {
-        eprintln!("Samsung sign-in URL (open manually if no browser appears):\n{sign_in_uri}");
+        if !json_output_enabled() {
+            eprintln!("Samsung sign-in URL (open manually if no browser appears):\n{sign_in_uri}");
+        }
         let redirect = Url::parse(&self.redirect_uri).map_err(|e| {
             AuthError::Protocol(format!("invalid Samsung redirect URI setting: {e}"))
         })?;
@@ -684,9 +762,11 @@ impl SamsungOAuth {
             .ok_or_else(|| AuthError::Protocol("loopback redirect URI has no port".into()))?;
         let listener = TcpListener::bind((host.as_str(), port)).await?;
         info!(port, "Waiting for the Samsung sign-in callback");
+        emit_progress_event("browser_started");
         open_browser(sign_in_uri);
+        emit_progress_event("waiting_callback");
 
-        let accept = tokio::time::timeout(CALLBACK_TIMEOUT, listener.accept())
+        let accept = tokio::time::timeout(callback_timeout(), listener.accept())
             .await
             .map_err(|_| AuthError::Protocol("Samsung sign-in callback timed out".into()))??;
         let (mut socket, _) = accept;
@@ -733,23 +813,29 @@ impl SamsungOAuth {
         let registration = match browser::CallbackRegistration::install() {
             Ok(registration) => Some(registration),
             Err(error) => {
-                eprintln!("warning: could not register the ms-app:// callback: {error}");
+                if !json_output_enabled() {
+                    eprintln!("warning: could not register the ms-app:// callback: {error}");
+                }
                 None
             }
         };
 
-        eprintln!(
-            "\nSign-in continues in your browser.\n\
-             If the page keeps loading after you sign in, the browser could not hand the\n\
-             ms-app:// redirect to Seuil. Either:\n\
-               - choose \"Open\" when the browser asks for \"Seuil Auth Callback\", or\n\
-               - open the browser console (Ctrl+Shift+K in Firefox, Ctrl+Shift+J in\n\
-                 Chrome/Chromium), copy the complete ms-app://... URL it prints, paste it\n\
-                 here, and press Enter.\n\
-             Firefox may log \"Prevented navigation ... unknown protocol\"; that is normal\n\
-             when it has no handler for ms-app://, and the URL in that message still works."
-        );
+        if !json_output_enabled() {
+            eprintln!(
+                "\nSign-in continues in your browser.\n\
+                 If the page keeps loading after you sign in, the browser could not hand the\n\
+                 ms-app:// redirect to Seuil. Either:\n\
+                   - choose \"Open\" when the browser asks for \"Seuil Auth Callback\", or\n\
+                   - open the browser console (Ctrl+Shift+K in Firefox, Ctrl+Shift+J in\n\
+                     Chrome/Chromium), copy the complete ms-app://... URL it prints, paste it\n\
+                     here, and press Enter.\n\
+                 Firefox may log \"Prevented navigation ... unknown protocol\"; that is normal\n\
+                 when it has no handler for ms-app://, and the URL in that message still works."
+            );
+        }
+        emit_progress_event("browser_started");
         open_browser(sign_in_uri);
+        emit_progress_event("waiting_callback");
 
         let stdin = read_stdin_line();
         let socket = async {
@@ -761,7 +847,7 @@ impl SamsungOAuth {
             }
         };
 
-        let raw = tokio::time::timeout(CALLBACK_TIMEOUT, async {
+        let raw = tokio::time::timeout(callback_timeout(), async {
             tokio::select! {
                 received = socket => received,
                 line = stdin => match line {
@@ -1161,7 +1247,9 @@ fn open_browser_with(program: &str, url: &str) {
             });
         }
         Err(error) => {
-            eprintln!("{}", browser_failure_notice(url, &error));
+            if !json_output_enabled() {
+                eprintln!("{}", browser_failure_notice(url, &error));
+            }
             warn!(error = %error, "Could not launch a browser; printed the URL for manual sign-in");
         }
     }

@@ -8,15 +8,35 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use serde::Serialize;
 use tracing::info;
 
 use crate::auth::Credentials;
 use crate::doctor::command_available;
 use crate::{Cli, config};
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[allow(clippy::duplicate_mod)]
+#[path = "cache.rs"]
+mod cache_for_tests;
+
+/// Options for a non-interactive `seuil setup --json` mode.
+pub struct SetupJsonOptions<'a> {
+    pub reauth: bool,
+    pub install_bluez_dropin: bool,
+    pub devices: bool,
+    pub enroll: bool,
+    pub apply: bool,
+    pub json: bool,
+    pub phone: Option<&'a str>,
+    pub buds: Option<&'a str>,
+    pub result_file: Option<&'a Path>,
+}
 
 /// Systemd unit name, also the service name.
 const SERVICE: &str = "seuil.service";
@@ -34,11 +54,16 @@ const BLUEZD_CANDIDATES: [&str; 2] = [
 
 /// Resolves the bluetoothd executable this system ships, so the printed drop-in
 /// never carries an `ExecStart` path from another distribution.
-fn resolve_bluetoothd() -> Option<&'static str> {
+fn resolve_bluetoothd() -> Option<String> {
+    #[cfg(test)]
+    if let Some(override_value) = test_bluetoothd_override() {
+        return override_value;
+    }
     BLUEZD_CANDIDATES
         .iter()
         .copied()
         .find(|candidate| executable_file(Path::new(candidate)))
+        .map(str::to_string)
 }
 
 /// Builds the optional drop-in that starts the resolved bluetoothd with BlueZ
@@ -162,6 +187,105 @@ fn classify(class: Option<u32>, name: &str) -> Role {
     Role::Other
 }
 
+/// Normalizes a Bluetooth MAC address to uppercase `AA:BB:CC:DD:EE:FF`.
+/// [FR-049|FR-050]
+pub fn normalize_mac(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 6
+        || parts
+            .iter()
+            .any(|part| part.len() != 2 || !part.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        anyhow::bail!("invalid Bluetooth address; expected AA:BB:CC:DD:EE:FF");
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+/// Validates a phone/Buds selection against the paired device list. Used by
+/// both `--apply --json` and the GUI pre-check. [FR-049|FR-050]
+pub fn validate_selection(
+    phone_raw: &str,
+    buds_raw: &str,
+    paired_addresses: &[String],
+) -> Result<(String, String)> {
+    let phone = normalize_mac(phone_raw).context("validate phone address")?;
+    let buds = normalize_mac(buds_raw).context("validate buds address")?;
+    if phone == buds {
+        anyhow::bail!("the phone and the Buds must be different devices");
+    }
+    let mut paired: Vec<String> = paired_addresses
+        .iter()
+        .map(|address| {
+            normalize_mac(address).unwrap_or_else(|_| address.trim().to_ascii_uppercase())
+        })
+        .collect();
+    paired.sort();
+    paired.dedup();
+    if !paired.iter().any(|address| address == &phone) {
+        anyhow::bail!("the selected phone address is not in the paired device list");
+    }
+    if !paired.iter().any(|address| address == &buds) {
+        anyhow::bail!("the selected Buds address is not in the paired device list");
+    }
+    Ok((phone, buds))
+}
+
+/// Removes secrets, callback URLs, and control characters from error text
+/// written to stderr, JSON, or the cache error log. [NFR-012]
+pub fn redact_sensitive_text(input: &str) -> String {
+    let flattened = input
+        .chars()
+        .map(|character| {
+            if character.is_control() || character == '\t' || character == '\n' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let redacted = flattened
+        .split_whitespace()
+        .map(|token| {
+            if token.contains("ms-app://")
+                || token.contains("https://")
+                || token.contains("http://")
+            {
+                "[redacted-url]"
+            } else if token.to_ascii_lowercase().contains("token=")
+                || token.to_ascii_lowercase().contains("account_key")
+            {
+                "[redacted]"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    redacted.chars().take(600).collect()
+}
+
+fn privileged_command_text(copy_path: &Path) -> String {
+    format!(
+        "sudo install -Dm644 {} {BLUEZ_DROPIN_PATH}\nsudo systemctl daemon-reload\n\
+         sudo systemctl restart bluetooth",
+        copy_path.display()
+    )
+}
+
+/// Returns the BlueZ guidance and exact privileged command for display in the
+/// GUI without writing a file. [FR-052]
+pub fn bluez_guidance_preview() -> (String, String) {
+    let config_dir = config::config_dir();
+    match resolve_bluetoothd() {
+        Some(bluetoothd) => (
+            bluez_dropin_guidance_text(Some(&bluetoothd)),
+            privileged_command_text(&config_dir.join("bluetooth-override.conf")),
+        ),
+        None => (bluez_dropin_guidance_text(None), String::new()),
+    }
+}
+
 /// Runs the setup wizard.
 pub async fn run(cli: &Cli, reauth: bool, install_bluez_dropin: bool) -> Result<()> {
     println!("Seuil setup");
@@ -236,6 +360,581 @@ pub async fn run(cli: &Cli, reauth: bool, install_bluez_dropin: bool) -> Result<
     Ok(())
 }
 
+struct AuthJsonGuard;
+
+impl AuthJsonGuard {
+    fn enable() -> Self {
+        crate::auth::set_json_output(true);
+        Self
+    }
+}
+
+impl Drop for AuthJsonGuard {
+    fn drop(&mut self) {
+        crate::auth::set_json_output(false);
+    }
+}
+
+#[derive(Serialize)]
+struct ProgressEvent<'a> {
+    event: &'a str,
+}
+
+#[derive(Serialize)]
+struct FailedEvent<'a> {
+    event: &'a str,
+    code: &'a str,
+    message: &'a str,
+}
+
+fn emit_json<T: Serialize>(value: &T) {
+    if let Ok(line) = serde_json::to_string(value) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+fn emit_event(event: &str) {
+    emit_json(&ProgressEvent { event });
+}
+
+fn emit_failed_event(code: &str, message: &str) {
+    emit_json(&FailedEvent {
+        event: "failed",
+        code,
+        message,
+    });
+}
+
+/// Runs one of the non-interactive JSON setup modes and returns the process
+/// exit code. Stdout carries only the JSON/NDJSON contract. [FR-050]
+pub async fn run_json(cli: &Cli, options: SetupJsonOptions<'_>) -> i32 {
+    let selected = [options.devices, options.enroll, options.apply]
+        .iter()
+        .filter(|flag| **flag)
+        .count();
+    if selected != 1 || !options.json {
+        let message = if selected > 1 {
+            "choose only one of --devices, --enroll, or --apply"
+        } else if selected == 0 {
+            "--json requires --devices, --enroll, or --apply"
+        } else {
+            "--devices, --enroll, and --apply require --json"
+        };
+        eprintln!("error: {message}");
+        return 1;
+    }
+    if options.devices {
+        return run_devices_json(cli).await;
+    }
+    if options.enroll {
+        return run_enroll_json(cli, options.reauth).await;
+    }
+    run_apply_json(
+        cli,
+        options.install_bluez_dropin,
+        options.phone,
+        options.buds,
+        options.result_file,
+    )
+    .await
+}
+
+#[derive(Serialize)]
+struct DeviceJson {
+    address: String,
+    name: String,
+    role: &'static str,
+}
+
+#[derive(Serialize)]
+struct DevicesJson {
+    adapter: String,
+    devices: Vec<DeviceJson>,
+}
+
+async fn run_devices_json(cli: &Cli) -> i32 {
+    let devices = match paired_devices(&cli.adapter).await {
+        Ok(devices) => devices,
+        Err(error) => {
+            let message = redact_sensitive_text(&format!(
+                "could not list paired Bluetooth devices: {error:#}"
+            ));
+            eprintln!("error: {message}");
+            return 1;
+        }
+    };
+    let payload = DevicesJson {
+        adapter: cli.adapter.clone(),
+        devices: devices
+            .into_iter()
+            .map(|device| DeviceJson {
+                address: device.address,
+                name: device.name,
+                role: device.role.label(),
+            })
+            .collect(),
+    };
+    match serde_json::to_string(&payload) {
+        Ok(line) => {
+            println!("{line}");
+            0
+        }
+        Err(error) => {
+            eprintln!(
+                "error: {}",
+                redact_sensitive_text(&format!("could not serialize devices: {error}"))
+            );
+            1
+        }
+    }
+}
+
+async fn run_enroll_json(cli: &Cli, reauth: bool) -> i32 {
+    match Credentials::load() {
+        Ok(Some(stored)) if !stored.account_key.is_empty() && !reauth => {
+            emit_event("enrolled");
+            return 0;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let message =
+                redact_sensitive_text(&format!("could not load Samsung credentials: {error:#}"));
+            emit_failed_event("error", &message);
+            eprintln!("{message}");
+            return 1;
+        }
+    }
+
+    let mut auth_args: Vec<String> = vec![
+        "seuil".into(),
+        "--auth-login".into(),
+        "--auth-server".into(),
+        cli.auth_server.clone(),
+        "--adapter".into(),
+        cli.adapter.clone(),
+    ];
+    if let Some(address) = &cli.bt_address {
+        auth_args.push("--bt-address".into());
+        auth_args.push(address.clone());
+    }
+    let auth_cli = Cli::parse_from(auth_args);
+    let _guard = AuthJsonGuard::enable();
+    match crate::run_auth(&auth_cli).await {
+        Ok(()) => {
+            emit_event("enrolled");
+            0
+        }
+        Err(error) => {
+            let code = crate::auth::enrollment_failure_code(&error);
+            let message = redact_sensitive_text(&format!("{error:#}"));
+            let message = if message.is_empty() {
+                "Samsung account enrollment failed".to_string()
+            } else {
+                message
+            };
+            emit_failed_event(code, &message);
+            eprintln!("{message}");
+            1
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ApplySuccess {
+    config_path: String,
+    unit_path: String,
+    service_status: String,
+    dropin_copy_path: String,
+    guidance_text: String,
+    privileged_command: String,
+}
+
+struct ApplyError {
+    failed_command: String,
+    message: String,
+}
+
+impl ApplyError {
+    fn new(failed_command: impl Into<String>, message: impl AsRef<str>) -> Self {
+        let message = redact_sensitive_text(message.as_ref());
+        Self {
+            failed_command: failed_command.into(),
+            message: if message.is_empty() {
+                "apply failed".to_string()
+            } else {
+                message
+            },
+        }
+    }
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn sibling_stderr_path(result_file: &Path) -> PathBuf {
+    let mut path = result_file.as_os_str().to_os_string();
+    path.push(".stderr");
+    PathBuf::from(path)
+}
+
+fn write_checkpoint_file(path: &Path, contents: &str) -> std::result::Result<(), String> {
+    write_atomic(path, contents.as_bytes(), 0o600)
+        .map_err(|error| redact_sensitive_text(&format!("write {}: {error:#}", path.display())))
+}
+
+fn command_failure(command: &str, output: &std::process::Output) -> ApplyError {
+    let mut detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if detail.is_empty() {
+        detail = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    }
+    if detail.is_empty() {
+        ApplyError::new(command, format!("{command} failed with {}", output.status))
+    } else {
+        ApplyError::new(
+            command,
+            format!("{command} failed with {}: {detail}", output.status),
+        )
+    }
+}
+
+fn run_systemctl_json(args: &[&str]) -> std::result::Result<(), ApplyError> {
+    let command = format!("systemctl {}", args.join(" "));
+    let output = Command::new("systemctl")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| ApplyError::new(&command, format!("could not run {command}: {error}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_failure(&command, &output))
+    }
+}
+
+struct DropinApplyState {
+    copy_path: Option<PathBuf>,
+    guidance_text: String,
+    privileged_command: String,
+}
+
+fn prepare_dropin_for_apply(
+    config_dir: &Path,
+    install: bool,
+) -> std::result::Result<DropinApplyState, ApplyError> {
+    let Some(bluetoothd) = resolve_bluetoothd() else {
+        let guidance_text = bluez_dropin_guidance_text(None);
+        if install {
+            let candidates = BLUEZD_CANDIDATES.join(", ");
+            return Err(ApplyError::new(
+                "--install-bluez-dropin",
+                format!(
+                    "--install-bluez-dropin was passed but no bluetoothd executable was found at \
+                     {candidates}; nothing was written under /etc; install the drop-in manually \
+                     with the correct ExecStart path"
+                ),
+            ));
+        }
+        return Ok(DropinApplyState {
+            copy_path: None,
+            guidance_text,
+            privileged_command: String::new(),
+        });
+    };
+    let dropin = bluez_dropin(&bluetoothd);
+    let copy_path = write_dropin(config_dir, &dropin)
+        .map_err(|error| ApplyError::new("write BlueZ drop-in copy", format!("{error:#}")))?;
+    let copy_path = absolute_path(&copy_path);
+    let guidance_text = bluez_dropin_guidance_text(Some(&bluetoothd));
+    let privileged_command = privileged_command_text(&copy_path);
+
+    if install {
+        let install_command = format!(
+            "sudo install -Dm644 {} {BLUEZ_DROPIN_PATH}",
+            copy_path.display()
+        );
+        let output = Command::new("sudo")
+            .args(["install", "-Dm644"])
+            .arg(&copy_path)
+            .arg(BLUEZ_DROPIN_PATH)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ApplyError::new(
+                    &install_command,
+                    format!(
+                        "could not run `{install_command}`: {error}; nothing was written under /etc"
+                    ),
+                )
+            })?;
+        if !output.status.success() {
+            let mut failure = command_failure(&install_command, &output);
+            failure.message = format!("{}; nothing was written under /etc", failure.message);
+            return Err(failure);
+        }
+        let output = Command::new("sudo")
+            .args(["systemctl", "daemon-reload"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ApplyError::new(
+                    "sudo systemctl daemon-reload",
+                    format!(
+                        "could not run `sudo systemctl daemon-reload`: {error}; the drop-in was \
+                         written but not activated; run `seuil doctor` to check"
+                    ),
+                )
+            })?;
+        if !output.status.success() {
+            let mut failure = command_failure("sudo systemctl daemon-reload", &output);
+            failure.message = format!(
+                "{}; the drop-in was written but not activated; run `seuil doctor` to check",
+                failure.message
+            );
+            return Err(failure);
+        }
+        let output = Command::new("sudo")
+            .args(["systemctl", "restart", "bluetooth"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                ApplyError::new(
+                    "sudo systemctl restart bluetooth",
+                    format!(
+                        "could not run `sudo systemctl restart bluetooth`: {error}; the drop-in \
+                         was written but not activated; run `seuil doctor` to check"
+                    ),
+                )
+            })?;
+        if !output.status.success() {
+            let mut failure = command_failure("sudo systemctl restart bluetooth", &output);
+            failure.message = format!(
+                "{}; the drop-in was written but not activated; run `seuil doctor` to check",
+                failure.message
+            );
+            return Err(failure);
+        }
+    }
+    Ok(DropinApplyState {
+        copy_path: Some(copy_path),
+        guidance_text,
+        privileged_command,
+    })
+}
+
+async fn apply_json(
+    cli: &Cli,
+    install_bluez_dropin: bool,
+    phone_raw: Option<&str>,
+    buds_raw: Option<&str>,
+) -> std::result::Result<ApplySuccess, ApplyError> {
+    let phone_raw = phone_raw
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ApplyError::new("validate phone address", "--phone is required"))?;
+    let buds_raw = buds_raw
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ApplyError::new("validate buds address", "--buds is required"))?;
+    let phone = normalize_mac(phone_raw)
+        .map_err(|error| ApplyError::new("validate phone address", format!("{error:#}")))?;
+    let buds = normalize_mac(buds_raw)
+        .map_err(|error| ApplyError::new("validate buds address", format!("{error:#}")))?;
+    if phone == buds {
+        return Err(ApplyError::new(
+            "validate distinct addresses",
+            "the phone and the Buds must be different devices",
+        ));
+    }
+
+    match Credentials::load() {
+        Ok(Some(stored)) if !stored.account_key.is_empty() => {}
+        Ok(_) => {
+            return Err(ApplyError::new(
+                "validate credentials",
+                "Samsung credentials are missing; enroll first",
+            ));
+        }
+        Err(error) => {
+            return Err(ApplyError::new(
+                "validate credentials",
+                format!("could not load Samsung credentials: {error:#}"),
+            ));
+        }
+    }
+
+    let devices = paired_devices(&cli.adapter).await.map_err(|error| {
+        ApplyError::new(
+            "list paired devices",
+            format!("could not list paired Bluetooth devices: {error:#}"),
+        )
+    })?;
+    let paired_addresses: Vec<String> = devices.into_iter().map(|device| device.address).collect();
+    let (phone, buds) = validate_selection(&phone, &buds, &paired_addresses)
+        .map_err(|error| ApplyError::new("validate paired devices", format!("{error:#}")))?;
+
+    let config_dir = config::try_config_dir()
+        .map_err(|error| ApplyError::new("write config", format!("{error:#}")))?;
+    ensure_private_dir(&config_dir)
+        .map_err(|error| ApplyError::new("write config", format!("{error:#}")))?;
+    let config_path = config_dir.join("config.toml");
+    let config_text = format!(
+        "# Seuil configuration\nphone_mac = \"{phone}\"\nbuds_mac = \"{buds}\"\n# adapter = \"{}\"\n# discover = true\n",
+        cli.adapter
+    );
+    write_atomic(&config_path, config_text.as_bytes(), 0o600)
+        .map_err(|error| ApplyError::new("write config", format!("{error:#}")))?;
+
+    let unit_path =
+        unit_path().map_err(|error| ApplyError::new("write user unit", format!("{error:#}")))?;
+    write_unit_file(&unit_path)
+        .map_err(|error| ApplyError::new("write user unit", format!("{error:#}")))?;
+
+    run_systemctl_json(&["--user", "daemon-reload"])?;
+    run_systemctl_json(&["--user", "enable", SERVICE])?;
+    run_systemctl_json(&["--user", "restart", SERVICE])?;
+    run_systemctl_json(&["--user", "is-active", SERVICE])?;
+
+    let dropin = prepare_dropin_for_apply(&config_dir, install_bluez_dropin)?;
+    Ok(ApplySuccess {
+        config_path: absolute_path(&config_path).to_string_lossy().into_owned(),
+        unit_path: absolute_path(&unit_path).to_string_lossy().into_owned(),
+        service_status: "active".into(),
+        dropin_copy_path: dropin
+            .copy_path
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        guidance_text: dropin.guidance_text,
+        privileged_command: dropin.privileged_command,
+    })
+}
+
+fn cache_root_for_result_file() -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        cache_for_tests::cache_root()
+    }
+    #[cfg(not(test))]
+    {
+        crate::cache::cache_root()
+    }
+}
+
+fn validate_result_file_path(path: &Path) -> Result<PathBuf> {
+    let root = cache_root_for_result_file()?;
+    #[cfg(test)]
+    let validated = cache_for_tests::validate_contained_file_path(&root, path)?;
+    #[cfg(not(test))]
+    let validated = crate::cache::validate_contained_file_path(&root, path)?;
+    Ok(validated)
+}
+
+struct ValidatedResultFiles {
+    result: PathBuf,
+    stderr: PathBuf,
+}
+
+fn validate_result_file_paths(path: &Path) -> Result<ValidatedResultFiles> {
+    let result = validate_result_file_path(path)?;
+    let stderr = validate_result_file_path(&sibling_stderr_path(&result))?;
+    Ok(ValidatedResultFiles { result, stderr })
+}
+
+async fn run_apply_json(
+    cli: &Cli,
+    install_bluez_dropin: bool,
+    phone: Option<&str>,
+    buds: Option<&str>,
+    result_file: Option<&Path>,
+) -> i32 {
+    let validated_result_files = match result_file {
+        Some(path) => match validate_result_file_paths(path) {
+            Ok(validated) => Some(validated),
+            Err(error) => {
+                eprintln!("error: {}", redact_sensitive_text(&format!("{error:#}")));
+                return 1;
+            }
+        },
+        None => None,
+    };
+    match apply_json(cli, install_bluez_dropin, phone, buds).await {
+        Ok(success) => {
+            let payload = match serde_json::to_string(&success) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    let message = redact_sensitive_text(&format!(
+                        "could not serialize apply result: {error}"
+                    ));
+                    write_apply_failure(
+                        validated_result_files.as_ref(),
+                        "serialize apply result",
+                        &message,
+                    );
+                    eprintln!("{message}");
+                    return 1;
+                }
+            };
+            if let Some(files) = validated_result_files.as_ref()
+                && let Err(error) = write_checkpoint_file(&files.result, &payload)
+            {
+                write_apply_failure(
+                    validated_result_files.as_ref(),
+                    "write result file",
+                    &redact_sensitive_text(&error),
+                );
+                eprintln!("error: {error}");
+                return 1;
+            }
+            println!("{payload}");
+            0
+        }
+        Err(failure) => {
+            write_apply_failure(
+                validated_result_files.as_ref(),
+                &failure.failed_command,
+                &failure.message,
+            );
+            eprintln!("{}", failure.message);
+            1
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ApplyFailureRecord<'a> {
+    failed_command: &'a str,
+    error: &'a str,
+}
+
+fn write_apply_failure(
+    result_files: Option<&ValidatedResultFiles>,
+    failed_command: &str,
+    message: &str,
+) {
+    let Some(files) = result_files else {
+        return;
+    };
+    let record = ApplyFailureRecord {
+        failed_command,
+        error: message,
+    };
+    if let Ok(serialized) = serde_json::to_string(&record) {
+        let _ = write_checkpoint_file(&files.result, &serialized);
+    }
+    let _ = write_checkpoint_file(&files.stderr, &format!("{message}\n"));
+}
+
 /// Enrolls the Samsung account when no credentials exist or `--reauth` is set.
 async fn ensure_enrolled(cli: &Cli, reauth: bool) -> Result<()> {
     let credentials = Credentials::load()?;
@@ -274,8 +973,30 @@ fn sanitize_device_label(raw: &str) -> String {
         .collect()
 }
 
+fn sort_paired_devices(devices: &mut [PairedDevice]) {
+    devices.sort_by(|a, b| {
+        let rank = |role: Role| match role {
+            Role::Phone => 0,
+            Role::Buds => 1,
+            Role::Other => 2,
+        };
+        rank(a.role)
+            .cmp(&rank(b.role))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 /// Lists paired BlueZ devices with a likely role.
 async fn paired_devices(adapter_name: &str) -> Result<Vec<PairedDevice>> {
+    #[cfg(test)]
+    if let Some(override_value) = test_paired_devices() {
+        return override_value
+            .map(|mut devices| {
+                sort_paired_devices(&mut devices);
+                devices
+            })
+            .map_err(anyhow::Error::msg);
+    }
     let session = bluer::Session::new().await?;
     let adapter = session.adapter(adapter_name)?;
     adapter.set_powered(true).await?;
@@ -298,16 +1019,7 @@ async fn paired_devices(adapter_name: &str) -> Result<Vec<PairedDevice>> {
             name: label,
         });
     }
-    devices.sort_by(|a, b| {
-        let rank = |role: Role| match role {
-            Role::Phone => 0,
-            Role::Buds => 1,
-            Role::Other => 2,
-        };
-        rank(a.role)
-            .cmp(&rank(b.role))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_paired_devices(&mut devices);
     Ok(devices)
 }
 
@@ -437,9 +1149,9 @@ fn print_bluez_dropin(install: bool) -> Result<()> {
         }
         return Ok(());
     };
-    let dropin = bluez_dropin(bluetoothd);
+    let dropin = bluez_dropin(&bluetoothd);
     let path = write_dropin(&config::try_config_dir()?, &dropin)?;
-    print!("{}", bluez_dropin_guidance_text(Some(bluetoothd)));
+    print!("{}", bluez_dropin_guidance_text(Some(&bluetoothd)));
 
     if !install {
         return Ok(());
@@ -568,6 +1280,117 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
         anyhow::bail!("systemctl {} exited with {status}", args.join(" "));
     }
     Ok(())
+}
+
+/// Test-only paired-device fixture; absent from non-test builds.
+#[cfg(test)]
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct TestPairedDevice {
+    pub address: String,
+    pub name: String,
+    pub role: String,
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl TestPairedDevice {
+    pub fn new(
+        address: impl Into<String>,
+        name: impl Into<String>,
+        role: impl Into<String>,
+    ) -> Self {
+        Self {
+            address: address.into(),
+            name: name.into(),
+            role: role.into(),
+        }
+    }
+}
+
+/// Test-only paired-device source; `None` uses the real BlueZ session.
+#[cfg(test)]
+static TEST_PAIRED_DEVICES: std::sync::Mutex<
+    Option<std::result::Result<Vec<PairedDevice>, String>>,
+> = std::sync::Mutex::new(None);
+
+/// Test-only bluetoothd override; `None` uses the real candidate probe and
+/// `Some(None)` simulates no resolved bluetoothd executable.
+#[cfg(test)]
+static TEST_BLUETOOTHD: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+/// Supplies the paired-device list returned by `paired_devices` in tests.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn set_test_paired_devices(devices: Vec<TestPairedDevice>) {
+    let converted = devices
+        .into_iter()
+        .map(|device| PairedDevice {
+            address: device.address,
+            name: sanitize_device_label(&device.name),
+            role: match device.role.trim().to_ascii_lowercase().as_str() {
+                "phone" => Role::Phone,
+                "buds" => Role::Buds,
+                _ => Role::Other,
+            },
+        })
+        .collect();
+    *TEST_PAIRED_DEVICES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Ok(converted));
+}
+
+/// Makes `paired_devices` fail with a test error message. [FR-050]
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn set_test_paired_devices_error(message: impl Into<String>) {
+    *TEST_PAIRED_DEVICES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Err(message.into()));
+}
+
+/// Restores the real BlueZ paired-device lookup after a test override.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn clear_test_paired_devices() {
+    *TEST_PAIRED_DEVICES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Overrides `resolve_bluetoothd` with a test path, or `None` for the
+/// no-bluetoothd branch. [FR-052]
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn set_test_bluetoothd(path: Option<&str>) {
+    *TEST_BLUETOOTHD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.map(str::to_string));
+}
+
+/// Restores the real bluetoothd candidate probe. [FR-052]
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn clear_test_bluetoothd() {
+    *TEST_BLUETOOTHD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+#[cfg(test)]
+fn test_paired_devices() -> Option<std::result::Result<Vec<PairedDevice>, String>> {
+    TEST_PAIRED_DEVICES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+#[cfg(test)]
+fn test_bluetoothd_override() -> Option<Option<String>> {
+    TEST_BLUETOOTHD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 #[cfg(test)]

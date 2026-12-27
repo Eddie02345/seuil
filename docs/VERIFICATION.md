@@ -1,8 +1,8 @@
 # Verification
 
-**Last updated:** 2026-12-23
-**Scope:** Open issue set #10, #11, #12, #13, and #18 (`specs/spec-open-issues-fixes.md`), plus issue #23 documentation review (`specs/spec-ble-advertisement.md`, revision 1.3)
-**Related sources:** `docs/requirements/FR-NFR-seuil-open-issues.md` (`FR-039`, `FR-040`, `NFR-010`), `DECISIONS.md` (2026-12-18 entries); issue #23: `docs/requirements/FR-NFR-seuil-ble-advertisement.md` (`FR-042` to `FR-046`, `NFR-011`), `docs/decisions/008-ble-advertisement-capability-fallback.md`, `docs/decisions/009-ble-advertisement-capability-detection.md`, `docs/task-plans/task-plan-ble-advertisement-capability-detection-20261223-2335.md`
+**Last updated:** 2026-12-27
+**Scope:** Open issue set #10, #11, #12, #13, and #18 (`specs/spec-open-issues-fixes.md`), issue #23 documentation review (`specs/spec-ble-advertisement.md`, revision 1.3), and the SteamOS Desktop Mode GUI and bootstrap delta (`specs/spec-steamos-deck-support.md`, revision 1.2)
+**Related sources:** `docs/requirements/FR-NFR-seuil-open-issues.md` (`FR-039`, `FR-040`, `NFR-010`), `DECISIONS.md` (2026-12-18 entries); issue #23: `docs/requirements/FR-NFR-seuil-ble-advertisement.md` (`FR-042` to `FR-046`, `NFR-011`), `docs/decisions/008-ble-advertisement-capability-fallback.md`, `docs/decisions/009-ble-advertisement-capability-detection.md`, `docs/task-plans/task-plan-ble-advertisement-capability-detection-20261223-2335.md`; SteamOS GUI delta: `docs/requirements/FR-NFR-seuil-steamos-hardening.md`, `docs/decisions/010-steamos-desktop-gui.md`, `docs/task-plans/task-plan-steamdeck-gui-setup-20261227-1302.md`
 
 ## Current status
 
@@ -13,6 +13,12 @@ evidence. Do not report any item passed before that run. No hardware
 verification is claimed for the revision 1.3 capability detection follow-up.
 The reporter's 2026-12-23 follow-up records only an experimental-OFF observation;
 experimental-ON and end-to-end Auto Switch behavior remain unverified.
+
+No physical Steam Deck or SteamOS hardware verification is claimed for the
+Desktop Mode GUI and bootstrap delta. The live SteamOS checks in the section
+below remain **UNVERIFIED**. The design decisions for the GUI, install layout,
+drop-in policy, and portable build target are recorded in
+`docs/decisions/010-steamos-desktop-gui.md`.
 
 ## Hardware verification checklist (FR-040)
 
@@ -71,6 +77,48 @@ When running the checklist, record:
 - `journalctl --user -u seuil.service -f` timestamps for the route-readiness and ownership records, and `seuil doctor` output.
 
 This section currently has no hardware run record.
+
+## SteamOS Desktop Mode GUI and bootstrap checks
+
+No physical Steam Deck or SteamOS hardware verification is claimed here. The
+design decisions, including the `$HOME` install layout, the flag-gated BlueZ
+drop-in policy with the SteamOS `/etc` allowlist caveat, the portable build
+target, and the Desktop Mode GUI, launcher, and JSON contracts, are recorded in
+`docs/decisions/010-steamos-desktop-gui.md`.
+
+The checks below remain **UNVERIFIED** until a live SteamOS image or physical
+Deck run records evidence. Hermetic tests and static validation do not verify
+any live SteamOS behavior. Use **VERIFIED** only after a live run with recorded
+evidence.
+
+| ID | Check | Expected result | Status |
+|---|---|---|---|
+| STEAMOS-01 | Current SteamOS image tool presence | `kdialog`, `zenity`, `xdg-utils`, and `desktop-file-utils` are present on the current SteamOS image (or the realized fallback or degradation path is recorded); `kdialog` is preferred and `zenity` is the fallback when `kdialog` is absent | **UNVERIFIED** (not checked on a current image) |
+| STEAMOS-02 | Flatpak browser `ms-app://` handoff | A browser installed as a Flatpak hands the `ms-app://` callback to the host desktop entry, or the GUI paste prompt path succeeds when the handoff fails | **UNVERIFIED** (not run on hardware) |
+| STEAMOS-03 | SteamOS `/etc` allowlist coverage | `/etc/atomic-update.conf.d/` entry covers `systemd/system/bluetooth.service.d/override.conf` so the optional consented drop-in survives an OS update; record whether the default keep list already covers it | **UNVERIFIED** (not tested across an OS update) |
+| STEAMOS-04 | Physical Deck Desktop Mode walkthrough | From a browser download and `.download` rename of `seuil-setup-bootstrap.desktop`, execute the entry in Desktop Mode, complete GUI setup (browser sign-in or paste, device selection, apply), handle BlueZ consent or decline, and finish doctor; no terminal typing except the documented single paste fallback | **UNVERIFIED** (not run on hardware) |
+| STEAMOS-05 | Live doctor pass with phone and Buds | Plain `seuil doctor` and `seuil doctor --json` report a passing blocking status with a paired Samsung phone and Galaxy Buds on the Deck | **UNVERIFIED** (not run on hardware) |
+
+To clear these checks, record the SteamOS version, the four tool versions,
+whether a Flatpak browser delivered `ms-app://`, the allowlist file and whether
+the drop-in survived an update, the Desktop Mode walkthrough steps, and the
+diagnostics in the "Hardware run record" section.
+
+### Hermetic verification results (2026-12-27)
+
+These results come from hermetic tests and static checks, not physical Steam
+Deck or SteamOS hardware. This table records the final hermetic run after the
+rework, including the auth, dialog-error, result-file, cache-root, and sibling
+`.stderr` containment tests.
+
+| Check | Result | Evidence |
+|---|---|---|
+| `cargo test --manifest-path daemon/Cargo.toml --quiet` | Passed: 1151 passed, 21 ignored, 0 failed across 17 binaries | final hermetic test run |
+| New-code line coverage | 75.99% (2048/2695 lines) | coverage report from the final hermetic test run |
+| `bash -n install.sh` | Passed | static syntax check |
+| `desktop-file-validate seuil-setup-bootstrap.desktop` | Passed | static validation |
+| `cargo clippy --all-targets -- -D warnings` | Passed | clippy run |
+| `cargo fmt --check` | Blocked by formatting diffs in five untouched test files and by pre-existing formatting diffs on pre-existing lines in `open_issues_acceptance_test.rs` (which was touched in this change to add module shims); no new-code formatting issue is claimed as cleared | formatter output |
 
 ## Instrumentation review (FR-039, NFR-010)
 

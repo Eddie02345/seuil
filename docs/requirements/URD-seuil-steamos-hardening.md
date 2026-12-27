@@ -1,7 +1,7 @@
 # Seuil SteamOS Hardening Sprint: User Requirements Document
 
-**Version:** 1.1
-**Date:** 2026-12-18
+**Version:** 1.2
+**Date:** 2026-12-27
 **Author:** [Author]
 **Status:** DRAFT
 
@@ -33,6 +33,8 @@
 | UR-005 | The user shall have a daemon that recovers by itself after suspend/resume, Bluetooth power toggles, and bluetoothd or PipeWire restarts, without a wedged or half-dead state. | Desktop user, deck user | BR-001 | Must |
 | UR-006 | The user shall trust that Samsung account credentials never appear in terminal output or logs and are never silently replaced after a partial failure. | All users | BR-004 | Must |
 | UR-007 | The maintainer shall be able to run the full verification suite and receive a definitive pass or fail with zero warnings, plus tests that encode the settled timing and parsing boundaries. | Maintainer | BR-003 | Must |
+| UR-014 | The Steam Deck user shall be able to open a Desktop Mode GUI or one-click launcher entry under `$HOME`, installed by the release bootstrap `seuil-setup-bootstrap.desktop` or relaunched from `~/.local/share/applications/seuil-setup.desktop`, that installs the published prebuilt release and completes setup with no terminal typing, keeping scratch and cache paths under `$HOME` and refusing the GUI-driven interactive setup and Samsung sign-in phases outside a graphical desktop session while terminal `seuil setup` stays unchanged. | Deck user | BR-010 | Must |
+| UR-015 | The user shall see doctor results in the GUI with pass, info, warn, and fail lines plus next actions, see the exact BlueZ experimental drop-in command and SteamOS allowlist caveat with `/etc` written only after explicit consent, and complete install, setup, and doctor without Decky Loader installed. | Deck user, desktop user | BR-010 | Must |
 
 ### 4. Use case summaries
 
@@ -68,12 +70,21 @@
 - **Main scenario:** Close the lid; open it; observe teardown then clean re-init in the logs; confirm the phone sees the advertisement again
 - **Key extensions:** Rapid sleep/wake flapping (state converges, no duplicates); adapter powered off and on (same outcome)
 
+#### UC-005: Install and set up seuil from Desktop Mode without a terminal
+
+- **Primary actor:** Deck user
+- **Precondition:** SteamOS 3.x with Desktop Mode and a graphical desktop session, network access
+- **Success guarantee:** Release bootstrap `seuil-setup-bootstrap.desktop` or the repeat launcher `~/.local/share/applications/seuil-setup.desktop` starts the flow and completes prebuilt install plus setup with no terminal typing; binary under `~/.local/bin`, config at `~/.config/seuil/config.toml` with 0600 in a 0700 directory, user unit under `~/.config/systemd/user/`, nothing written outside `$HOME` except a consensually confirmed optional drop-in, and the GUI renders doctor pass, info, warn, and fail lines from the hermetic check-set tests; the live doctor pass and Deck walkthrough are deferred to the pre-merge or live SteamOS gate
+- **Main scenario:** Download and execute `seuil-setup-bootstrap.desktop`; it downloads the pinned `install.sh` under `$HOME`, runs `install.sh --from-release` with `$HOME` scratch, and starts `~/.local/bin/seuil gui`; the GUI writes the repeat launcher; enrollment opens the browser and accepts the callback or a pasted URL; user selects paired phone and Buds; GUI applies config and unit, shows BlueZ guidance, and runs doctor showing pass, info, warn, and fail lines
+- **Key extensions:** No graphical session (GUI-driven setup/sign-in refused; terminal `seuil setup` unchanged); checksum mismatch (no partial binary); same device selected twice or an address absent from the paired list (re-prompt or reject, no write); browser callback unavailable (pasted URL fallback); Decky Loader absent (no effect); optional drop-in declined (nothing written under `/etc`)
+
 ### 5. Scope
 
 #### In scope (user-facing capabilities)
 
-- One-command diagnostics with stable exit codes.
-- Prebuilt installation for SteamOS and any Linux with glibc 2.31 or newer.
+- One-command diagnostics with stable exit codes, plus GUI doctor results with pass, info, warn, and fail lines and next actions.
+- Prebuilt installation for SteamOS and any Linux with glibc 2.31 or newer, including the release-published `seuil-setup-bootstrap.desktop` and `install.sh`, a repeat launcher under `~/.local/share/applications`, and a Desktop Mode GUI that completes install and setup with no terminal typing and no writes outside `$HOME` by default.
+- Optional BlueZ experimental drop-in guidance with the exact command, SteamOS allowlist caveat, and explicit consent only.
 - Deterministic, audio-triggered handoffs with call awareness.
 - Self-recovery after suspend, power toggles, and service restarts.
 
@@ -83,12 +94,15 @@
 |---------------|--------|-------------|
 | Interactive Samsung sign-in inside Gaming Mode | The OAuth callback needs a desktop browser and MIME registration (decision 002) | Never (by design) |
 | Building from source on the Deck | The immutable rootfs has no toolchain and wipes pacman installs on update | Prebuilt path covers it |
+| Decky Loader plugin or Gaming Mode GUI | Decky requires root installation and a system service, and interactive setup and sign-in need Desktop Mode | Deferred, out of build scope |
+| Physical Steam Deck hardware verification and live doctor pass | No phone, Buds, physical Steam Deck, or SteamOS VM is used in this sprint; live checks and the live doctor pass stay listed as unverified | Pre-merge or pending live SteamOS gate |
 
 ### 6. Assumptions
 
-- Users can reach Desktop Mode once for setup and enrollment.
+- Users can reach Desktop Mode once for setup and enrollment, and it provides a graphical session with `kdialog` or `zenity` (stock image presence pending a live check).
 - The phone runs the Samsung Continuity service and advertises the CoC PSM.
 - SteamOS keeps `/home` across A/B updates and runs PipeWire as a user service.
+- A fresh Deck may need one GUI browser install before the download bootstrap; the pasted callback URL path remains available.
 
 ### 7. Open questions
 
@@ -104,6 +118,11 @@
 | peak-window rule | A stream is active when RUNNING and its peak stays above -60 dBFS over 200 ms |
 | blocking check | A doctor check whose failure exits 1 |
 | advisory check | A doctor check whose failure is reported but does not block |
+| Desktop Mode GUI | The `seuil gui` dialog flow that runs setup, doctor, and optional BlueZ guidance after install |
+| Bootstrap desktop entry | The release asset `seuil-setup-bootstrap.desktop` that downloads `install.sh`, runs `install.sh --from-release` under `$HOME`, and starts `seuil gui` |
+| Repeat-launch launcher | The `~/.local/share/applications/seuil-setup.desktop` entry written by `seuil gui` for later Desktop Mode launches |
+| JSON CLI contract | Non-interactive `--json` modes of `seuil setup` and `seuil doctor` consumed by the GUI |
+| Decky Loader | Optional Gaming Mode plugin loader; never required and out of build scope |
 
 ### 9. Revision history
 
@@ -111,3 +130,4 @@
 |---------|------|--------|---------|
 | 1.0 | 2026-11-18 | [Author] | Initial draft |
 | 1.1 | 2026-12-18 | [Author] | Extended UR-001 and UC-001 for packaged executable path support while retaining `~/.local/bin` as the documented default (delta `URD-seuil-open-issues.md`) |
+| 1.2 | 2026-12-27 | [Author] | Added UR-014, UR-015, and UC-005 for the Desktop Mode GUI and one-click launcher, GUI doctor results, BlueZ consent guidance, Decky optionality, and unverified hardware checks; rework 1 adds the release bootstrap asset and repeat launcher distinction, the info doctor marker, GUI-scoped session refusal, and the deferred live doctor pass (research `docs/research/steamdeck-setup-research.md`) |

@@ -10,8 +10,9 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bluer::{Adapter, AddressType};
+use serde::Serialize;
 use tokio::time::timeout;
 
 use crate::auth::Credentials;
@@ -88,12 +89,26 @@ impl CheckLine {
     }
 }
 
+/// One check serialized for `seuil doctor --json`. [FR-050]
+#[derive(Serialize)]
+struct JsonCheck<'a> {
+    blocking: bool,
+    name: &'a str,
+    status: &'a str,
+    detail: &'a str,
+}
+
 /// Runs the checks and returns the process exit code.
 ///
 /// 0 when every blocking check passes, 1 when a blocking check fails, 2 when
-/// the check runner itself fails.
-pub async fn run(cli: &Cli) -> i32 {
-    match render(cli).await {
+/// the check runner itself fails. [FR-001] [FR-050]
+pub async fn run(cli: &Cli, json: bool) -> i32 {
+    let outcome = if json {
+        render_json(cli).await
+    } else {
+        render(cli).await
+    };
+    match outcome {
         Ok(failed) => {
             if failed {
                 1
@@ -102,18 +117,64 @@ pub async fn run(cli: &Cli) -> i32 {
             }
         }
         Err(error) => {
-            eprintln!("fail  doctor          internal error: {error:#}");
+            if json {
+                let mut chain = error.chain();
+                let subsystem = chain
+                    .next()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "doctor check runner".to_string());
+                let cause = chain.next().map(ToString::to_string).unwrap_or_default();
+                let combined = if cause.is_empty() {
+                    subsystem
+                } else {
+                    format!("{subsystem}: {cause}")
+                };
+                eprintln!("{}", internal_error_line(&combined));
+            } else {
+                eprintln!("fail  doctor          internal error: {error:#}");
+            }
             2
         }
+    }
+}
+
+fn internal_error_line(text: &str) -> String {
+    let cleaned = text
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let redacted = cleaned
+        .split_whitespace()
+        .map(|token| {
+            if token.contains("ms-app://")
+                || token.contains("https://")
+                || token.contains("http://")
+            {
+                "[redacted-url]"
+            } else {
+                token
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line: String = redacted.chars().take(400).collect();
+    if line.is_empty() {
+        "internal error: doctor check runner".to_string()
+    } else {
+        format!("internal error: {line}")
     }
 }
 
 /// Collects and prints the checks; returns whether a blocking check failed.
 async fn render(cli: &Cli) -> Result<bool> {
     let lines = collect(cli).await?;
-    let failed = lines
-        .iter()
-        .any(|line| line.blocking && line.status == Status::Fail);
+    let failed = has_blocking_failure(&lines);
 
     let mut out = std::io::stdout().lock();
     for line in &lines {
@@ -121,6 +182,32 @@ async fn render(cli: &Cli) -> Result<bool> {
     }
     out.flush()?;
     Ok(failed)
+}
+
+/// Collects and prints the checks as one JSON array. [FR-050]
+async fn render_json(cli: &Cli) -> Result<bool> {
+    let lines = collect(cli).await.context("doctor check runner")?;
+    let failed = has_blocking_failure(&lines);
+    let items: Vec<JsonCheck<'_>> = lines
+        .iter()
+        .map(|line| JsonCheck {
+            blocking: line.blocking,
+            name: line.name,
+            status: line.tag(),
+            detail: &line.detail,
+        })
+        .collect();
+    let payload = serde_json::to_string(&items).context("doctor JSON serializer")?;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{payload}").context("doctor stdout")?;
+    out.flush().context("doctor stdout")?;
+    Ok(failed)
+}
+
+fn has_blocking_failure(lines: &[CheckLine]) -> bool {
+    lines
+        .iter()
+        .any(|line| line.blocking && line.status == Status::Fail)
 }
 
 async fn collect(cli: &Cli) -> Result<Vec<CheckLine>> {

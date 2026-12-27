@@ -114,5 +114,14 @@ Plan: .agent/main-plan/plan-issue-23-capability-detection-20261223-2335.md
 
 ## 2026-12-24: Version probe skips failing candidates and PID failure leaves experimental mode unconfirmed
 
-Decision: Clarifies the 2026-12-23 version-probe entry. A candidate whose `--version` run cannot spawn, fails, times out, or yields no parseable numeric major.minor version is skipped, and probing continues in resolution order to the next candidate; the first candidate with a parseable version wins, and the version is unknown only when every candidate fails. If the PID lookup fails, experimental mode stays unconfirmed even when a later known-path or PATH candidate yields a version at or above 5.83, because runtime process arguments are unavailable, so experimental carriers stay unconfirmed and base fallback applies.
-Plan: .agent/main-plan/plan-issue-23-capability-detection-20261223-2335.md
+Decision: Clarifies the 2026-12-23 version-probe entry. A candidate whose `--version` run cannot spawn, fails, times out, or yields no parseable numeric major.minor version is skipped, and probing continues in resolution order to the next candidate; the first candidate with a parseable version wins, and the version is unknown only when every candidate fails. Plan: .agent/main-plan/plan-issue-23-capability-detection-20261223-2335.md
+
+## 2026-12-27: Desktop Mode GUI and one-click launcher for Steam Deck setup
+
+Decision: Make Steam Deck install and setup easier with a Desktop Mode GUI or one-click launcher that completes install and setup with no terminal typing, installing and running everything under `$HOME` with no rootfs change or package manager. Research Steam Deck setup options first and save the report at `docs/research/steamdeck-setup-research.md`; interactive setup and Samsung sign-in stay in Desktop Mode; Decky Loader is optional, evaluated in research only, and out of build scope. The GUI-to-CLI contract is chosen by research and recorded in the spec for approval before any build step.
+Plan: .agent/main-plan/plan-steamdeck-gui-setup-20261227-1302.md
+
+## 2026-12-27: BlueZ drop-in handling in the Steam Deck GUI
+
+Decision: The Desktop Mode GUI reuses the existing flag-gated opt-in BlueZ experimental drop-in policy, shows the exact command and guidance, and writes `/etc` only with explicit user consent; it adds no new elevation mechanism.
+Plan: .agent/main-plan/plan-steamdeck-gui-setup-20261227-1302.md

@@ -35,7 +35,7 @@ jobs:
           apt-get -o Acquire::Check-Valid-Until=false update
           apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl git pkg-config \
-            libdbus-1-dev xz-utils
+            libdbus-1-dev xz-utils desktop-file-utils
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -67,6 +67,80 @@ jobs:
             echo "::error::non-basic or OpenSSL linkage: $unexpected"
             exit 1
           fi
+      - name: Validate and prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n install.sh
+          desktop-file-validate seuil-setup-bootstrap.desktop
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::release tag must match ^v[0-9A-Za-z._-]+$"
+            exit 1
+          fi
+          escaped_tag="$(printf '%s' "${tag}" | sed 's/[\\&|]/\\&/g')"
+          if grep -q 'releases/latest' seuil-setup-bootstrap.desktop; then
+            echo "::error::bootstrap entry must pin the release tag, not releases/latest"
+            exit 1
+          fi
+          placeholder_count="$(grep -o '__SEUIL_RELEASE_TAG__' seuil-setup-bootstrap.desktop | wc -l)"
+          if [[ "${placeholder_count}" -ne 2 ]]; then
+            echo "::error::bootstrap entry must contain the release-tag placeholder twice"
+            exit 1
+          fi
+          mkdir -p dist
+          sed "s|__SEUIL_RELEASE_TAG__|${escaped_tag}|g" seuil-setup-bootstrap.desktop > dist/seuil-setup-bootstrap.desktop
+          cp install.sh dist/install.sh
+          chmod 0755 dist/install.sh
+          if grep -q '__SEUIL_RELEASE_TAG__' dist/seuil-setup-bootstrap.desktop; then
+            echo "::error::bootstrap entry still contains the release-tag placeholder"
+            exit 1
+          fi
+          grep -Fq "releases/download/${tag}/install.sh" dist/seuil-setup-bootstrap.desktop
+          grep -Fq "SEUIL_VERSION='${tag}'" dist/seuil-setup-bootstrap.desktop
+          desktop-file-validate dist/seuil-setup-bootstrap.desktop
+          exec_line="$(grep -m1 '^Exec=' dist/seuil-setup-bootstrap.desktop)"
+          escaped="${exec_line#Exec=sh -c \"}"
+          escaped="${escaped%\"}"
+          script=""
+          i=0
+          while (( i < ${#escaped} )); do
+            ch="${escaped:i:1}"
+            if [[ "$ch" == '\' ]]; then
+              (( i + 2 < ${#escaped} )) || { echo "::error::dangling backslash in Exec"; exit 1; }
+              [[ "${escaped:i+1:1}" == '\' ]] || { echo "::error::invalid desktop-entry escape"; exit 1; }
+              nxt="${escaped:i+2:1}"
+              if [[ "$nxt" == '\' ]]; then
+                (( i + 3 < ${#escaped} )) || { echo "::error::dangling Exec backslash escape"; exit 1; }
+                [[ "${escaped:i+3:1}" == '\' ]] || { echo "::error::invalid Exec backslash escape"; exit 1; }
+                script+='\'
+                i=$((i+4))
+              elif [[ "$nxt" == '"' || "$nxt" == '$' || "$nxt" == '`' ]]; then
+                script+="$nxt"
+                i=$((i+3))
+              else
+                echo "::error::invalid Exec escape sequence"
+                exit 1
+              fi
+            elif [[ "$ch" == '%' ]]; then
+              [[ "${escaped:i+1:1}" == '%' ]] || { echo "::error::single percent in Exec, expected %%"; exit 1; }
+              script+='%'
+              i=$((i+2))
+            elif [[ "$ch" == '"' || "$ch" == '$' || "$ch" == '`' ]]; then
+              echo "::error::unescaped reserved character in Exec: ${ch}"
+              exit 1
+            else
+              script+="$ch"
+              i=$((i+1))
+            fi
+          done
+          printf '%s\n' "${script}" > /tmp/seuil-bootstrap-script.sh
+          sh -n /tmp/seuil-bootstrap-script.sh
+          if grep -q 'eval' /tmp/seuil-bootstrap-script.sh; then
+            echo "::error::bootstrap script must not use eval"
+            exit 1
+          fi
+          grep -Fq "SEUIL_VERSION='${tag}'" /tmp/seuil-bootstrap-script.sh
       - name: Pack
         shell: bash
         run: |
@@ -96,3 +170,6 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/install.sh
+            dist/seuil-setup-bootstrap.desktop
+          prerelease: ${{ contains(github.ref_name, '-') }}

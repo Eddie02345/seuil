@@ -60,6 +60,26 @@ mod media;
 #[path = "../src/setup.rs"]
 mod setup;
 
+/// Cache module included so auth/setup references to `crate::cache` resolve.
+/// [SPEC-001 | FR-048 | NFR-012]
+#[path = "../src/cache.rs"]
+mod cache;
+
+/// Minimal GUI module shim used when included setup/auth code references
+/// `crate::gui`; the GUI flow has its own scripted test harness.
+/// [SPEC-001 | FR-047 | NFR-013]
+mod gui {
+    pub const GUI_CHILD_MARKER: &str = "SEUIL_GUI_CHILD";
+
+    pub fn is_gui_child() -> bool {
+        false
+    }
+
+    pub fn ensure_gui_child_session() -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 /// Minimal doctor symbol needed by the included setup module; doctor's real
 /// checks are exercised through the built binary in the doctor test below.
 mod doctor {
