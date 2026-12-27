@@ -862,6 +862,17 @@ async fn main() -> Result<()> {
                 }
             }
             Some(mut ble_event) = ble_rx.recv() => {
+                if ble::is_peer_seuil_host(&ble_event) {
+                    if ble::is_peer_seuil_host_streaming(&ble_event) {
+                        let effects = coordinator.on_peer_host_streaming(Instant::now());
+                        if !effects.is_empty() {
+                            let ctx =
+                                wiring.effect_context(transport.advertiser_sender(), None);
+                            run_effects(effects, &ctx, &mut coordinator).await;
+                        }
+                    }
+                    continue;
+                }
                 // The phone advertises from a rotating BLE privacy address that
                 // BlueZ only resolves when it holds the phone's IRK. When the
                 // payload still proves the account (checksum plus a decrypted
@@ -996,11 +1007,6 @@ async fn main() -> Result<()> {
                         &dial,
                     )
                     .await;
-                }
-                let reclaim = coordinator.poll_reclaim(Instant::now());
-                if !reclaim.is_empty() {
-                    let ctx = wiring.effect_context(transport.advertiser_sender(), None);
-                    run_effects(reclaim, &ctx, &mut coordinator).await;
                 }
             }
             Some(media_event) = media_rx.recv() => {

@@ -124,6 +124,26 @@ pub struct BleAdvEvent {
     pub raw_data: Vec<u8>,
 }
 
+/// True when the event is another Seuil host's advertisement rather than a
+/// phone. Seuil hosts advertise a phone-kind account frame with
+/// `features=0`, `device_state=0`, and the idle/streaming notification bit.
+pub fn is_peer_seuil_host(event: &BleAdvEvent) -> bool {
+    matches!(event.device_type, DeviceType::Phone)
+        && event.context.is_some_and(|ctx| {
+            ctx.device_state == 0
+                && ctx.features == 0
+                && matches!(ctx.notification_state, NS_AUDIO_IDLE | NS_AUDIO_STREAMING)
+        })
+}
+
+/// True when another Seuil host advertises active local audio playback.
+pub fn is_peer_seuil_host_streaming(event: &BleAdvEvent) -> bool {
+    is_peer_seuil_host(event)
+        && event
+            .context
+            .is_some_and(|ctx| ctx.notification_state == NS_AUDIO_STREAMING)
+}
+
 impl BleAdvEvent {
     /// Peer device-context NS/AP network metadata; never audio state. [FR-035]
     ///
