@@ -428,14 +428,13 @@ overhead = 3 bytes
 | Legacy advertising data total including Flags AD and manufacturer AD overhead | 31 bytes | 3 Flags AD + 4 manufacturer AD overhead + payload | 29 bytes (within limit) | 33 bytes (over limit) |
 | Single legacy manufacturer payload with Flags AD present | 24 bytes | 31 - 3 - 4 | 22 bytes (within limit) | 26 bytes (over limit) |
 | Extended advertising data total including Flags AD and manufacturer AD overhead | fits within `MaxAdvLen` | 3 Flags AD + 4 manufacturer AD header + payload | n/a (extended carries the full payload) | 33 bytes (within limit when `MaxAdvLen` is at least 33) |
-| Scan response manufacturer AD entry without Flags AD | 31 bytes | 4 manufacturer AD overhead + payload | n/a | 30 bytes (within limit) |
+| Scan response manufacturer AD entry without Flags AD | 31 bytes | 4 manufacturer AD overhead + payload | n/a | 30 bytes for the complete 26-byte payload (within limit) |
 
 The exact boundaries are accepted: 31 bytes total legacy advertising data and a
 24-byte manufacturer payload with Flags AD present. 32 bytes total or a 25-byte
 manufacturer payload is rejected before submission. Flags AD applies to both
 legacy and extended advertising data and is omitted only from scan response
-data; a 26-byte payload plus the 4-byte manufacturer AD header is
-30 bytes. A 31-byte scan response manufacturer AD entry (27-byte payload plus
+data. The complete 26-byte payload plus the 4-byte manufacturer AD header uses 30 bytes. A 31-byte scan response manufacturer AD entry (27-byte payload plus
 4-byte header) is accepted, and a 32-byte entry (28-byte payload plus 4-byte
 header) is rejected. Extended advertising data includes Flags AD: the built
 packet is a 3-byte Flags AD entry plus a 4-byte manufacturer AD header plus the
@@ -444,6 +443,39 @@ bytes; an exact `MaxAdvLen` of 33 bytes is accepted and 32 bytes treats
 extended advertising as unavailable. `[INFERRED]` from the BlueZ legacy
 advertising size limit and the AD structure in section 2.1; not a new hardware
 capture.
+
+The carrier payloads are complete envelopes; the primary and scan-response
+properties are not concatenated:
+
+| Carrier | Primary `ManufacturerData` | `ScanResponseManufacturerData` |
+|---|---|---|
+| Extended | Complete 26-byte LTV-10 envelope | None |
+| Scan response | Empty manufacturer map; no Samsung entry | Complete 26-byte LTV-10 envelope |
+| Legacy/base fallback | Complete 22-byte LTV-6 envelope | None |
+
+The scan-response capability threshold is `MaxScnRspLen >= 30`: 29 bytes is
+insufficient and 30 bytes is sufficient. This capability threshold is separate
+from generic scan-response entry-budget validation, where a 31-byte entry is
+accepted and a 32-byte entry is rejected. The D-Bus primary
+`ManufacturerData` property is an empty map in scan-response mode. HCI capture
+on the documented Fedora Workstation 45 / BlueZ 5.88 / QCA9377 / Galaxy S23
+Ultra SM-S918B (Android 17/API 37, MCFDS 4.6.12.16) / Galaxy Buds3 Pro setup
+showed primary advertising data length 0 and scan-response length 30, with the
+complete 26-byte MCF payload in the scan response.
+
+#### Payload integrity
+
+Payload integrity is validated independently of carrier byte budgets. The full
+LTV-10 envelope must be exactly 26 bytes before it is used for either extended
+or scan-response advertising; the base LTV-6 fallback must be exactly 22 bytes.
+A missing full payload is normal when full-payload advertising is not
+applicable. A present but malformed full payload is not submitted through
+either full-payload carrier and produces the distinct `InvalidPayload`
+diagnostic, not `PayloadSizeRejected`. The advertiser then attempts the
+independently validated base fallback. If that base payload is malformed,
+advertisement construction fails clearly before BlueZ registration. Payload
+integrity failures are not carrier-budget failures and do not report
+`required_bytes` or `limit_bytes` as though a budget check had failed.
 
 #### Capability query and carrier order
 
@@ -536,24 +568,23 @@ experimental mode is enabled. The carrier order is:
    experimental mode is enabled, registered through a custom
    `org.bluez.LEAdvertisement1` object with the experimental `SecondaryChannel`
    property chosen from `SupportedSecondaryChannels`.
-2. A valid legacy base advertisement within legacy limits (22-byte base
-   payload, 29 bytes total) with the full 26-byte MCF payload placed in a BlueZ
-   scan response when extended advertising is unavailable and scan response is
-   confirmed (`SupportedCapabilities.MaxScnRspLen >= 30`, the running
-   bluetoothd version, parsed as numeric major and minor components from
-   `--version` stdout and compared numerically, is at or above 5.83, and BlueZ
-   experimental mode is enabled). The scan
-   response omits Flags AD and its 30-byte manufacturer AD entry (26-byte
-   payload plus 4-byte header) stays within 31 bytes. The repository note at
-   `daemon/src/ble/mod.rs:1515-1521` records that BlueZ's D-Bus advertisement
-   object has no scan-response field, so the advertiser attempts to register a
-   custom `org.bluez.LEAdvertisement1` object over `zbus` 5 exposing
-   `ManufacturerData` for the base advertisement and experimental
-   `ScanResponseManufacturerData` for the full payload through
-   `org.bluez.LEAdvertisingManager1.RegisterAdvertisement` only when the
-   scan-response carrier is confirmed and experimental mode is enabled;
-   unconfirmed or rejected support falls back per SCN-033.
-3. The 22-byte base payload registered within legacy limits (29 bytes total)
+2. The complete 26-byte LTV-10 envelope when extended advertising is
+   unavailable and scan response is confirmed (`MaxScnRspLen >= 30`, bluetoothd
+   5.83 or later, and experimental mode enabled). The custom advertisement sets
+   primary `ManufacturerData` to an empty map and places the complete envelope
+   in one `ScanResponseManufacturerData` entry, under company ID `0x0075`. The
+   scan response entry is 30 bytes and omits Flags AD. HCI capture on the
+   documented Fedora Workstation 45 / BlueZ 5.88 / QCA9377 / Galaxy S23 Ultra
+   SM-S918B (Android 17/API 37, MCFDS 4.6.12.16) / Galaxy Buds3 Pro setup
+   showed primary data length 0 and scan-response length 30 with the complete
+   payload. Samsung MCFDS processed the Buds record and selected the Buds Auto
+   Switch target; Seuil established the authenticated phone command channel
+   and sent Ready; both handoff directions succeeded. Raw Android scanner
+   callback bytes were not independently captured. These results apply only to
+   this configuration. Earlier 22+4 observations are historical evidence for
+   the superseded experiment only.
+
+3. The standalone 22-byte base envelope with LTV length 6, registered within legacy limits (29 bytes total)
    with a warning when scan response is unsupported, support is unconfirmed,
    the capability query fails, or registration is rejected after carrier-order
    advancement reaches the base-payload fallback, and only when no confirmed
@@ -590,6 +621,13 @@ candidate's `--version` fails, times out, or yields unparseable output, the
 version stays unknown with a redacted version-unavailable reason logged only
 after every candidate fails, and experimental carriers stay unconfirmed.
 `[INFERRED]`
+
+Malformed payload integrity does not enter this capability or budget
+classification: a present full payload whose length is not 26 bytes is
+diagnosed as `InvalidPayload`, the validated base fallback is attempted, and a
+base payload whose length is not 22 bytes fails construction before
+registration. A missing full payload remains a normal condition when the
+full-payload mode is not applicable.
 
 Setup and doctor guidance to enable BlueZ experimental mode for the extended
 and scan-response carriers while keeping the base fallback valid is deferred to
