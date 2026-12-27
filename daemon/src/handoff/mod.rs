@@ -540,6 +540,7 @@ pub struct HandoffCoordinator {
     desired_buds: Option<BudsAdRecord>,
     last_buds_connected: Option<bool>,
     last_acquisition_skip: Option<String>,
+    reclaim_at: Option<Instant>,
 }
 
 impl HandoffCoordinator {
@@ -562,6 +563,7 @@ impl HandoffCoordinator {
             desired_buds: None,
             last_buds_connected: None,
             last_acquisition_skip: None,
+            reclaim_at: None,
         }
     }
 
@@ -664,16 +666,65 @@ impl HandoffCoordinator {
                 effects.extend(self.request_acquisition(SwitchReason::Media, now));
             }
             MediaObservation::AudioStopped => {
+                self.reclaim_at = None;
                 if let Some(action) = self.state_machine.on_local_media_stop() {
                     effects.push(CoordinatorEffect::StateAction(action));
                 }
             }
             MediaObservation::PlayerPlaying(true) => {}
             MediaObservation::PlayerPlaying(false) => {
+                self.reclaim_at = None;
                 if let Some(action) = self.state_machine.on_local_media_stop() {
                     effects.push(CoordinatorEffect::StateAction(action));
                 }
             }
+        }
+        effects
+    }
+
+    /// Schedules a reclaim attempt for continuous local playback.
+    ///
+    /// When the phone takes the Buds while local audio keeps playing there is
+    /// no new `AudioStarted` edge to trigger another request. Retry after the
+    /// handoff dwell while local audio remains active, and stop when the Buds
+    /// return or local audio stops.
+    fn schedule_reclaim(&mut self, now: Instant) {
+        if self.desired_audio == Some(AudioState::Streaming)
+            && self.state_machine.config().auto_switch_enabled
+        {
+            self.reclaim_at = Some(now + self.dwell);
+        }
+    }
+
+    /// Returns a reclaim acquisition request when its dwell deadline is due.
+    pub fn poll_reclaim(&mut self, now: Instant) -> Vec<CoordinatorEffect> {
+        let Some(due) = self.reclaim_at else {
+            return Vec::new();
+        };
+        if now < due {
+            return Vec::new();
+        }
+        self.reclaim_at = None;
+        if self.desired_audio != Some(AudioState::Streaming)
+            || !self.state_machine.config().auto_switch_enabled
+            || self.ownership.linux_holds_audio_profile()
+        {
+            return Vec::new();
+        }
+        if self.pending.is_some() || self.pending_release.is_some() {
+            self.reclaim_at = Some(now + self.dwell);
+            return Vec::new();
+        }
+        let effects = self.request_acquisition(SwitchReason::Media, now);
+        if !effects.is_empty() {
+            info!("Re-requesting the Buds for continuous local playback");
+        }
+        if self.desired_audio == Some(AudioState::Streaming)
+            && !self.ownership.linux_holds_audio_profile()
+            && self.pending.is_none()
+            && self.pending_release.is_none()
+        {
+            self.reclaim_at = Some(now + self.dwell);
         }
         effects
     }
@@ -715,12 +766,16 @@ impl HandoffCoordinator {
                 // separate cooldown constant.
                 self.switch.last_request = Some(now);
                 effects.push(CoordinatorEffect::PauseLocalPlayback);
+                self.schedule_reclaim(now);
             }
             if returned && self.switch.call.call_active() {
                 // [FR-036] Defined buds-returned call-end observation: a call
                 // that owned the Buds on the phone ends when they return here.
                 self.switch.call.observe_call_state(false);
                 info!("Buds returned to Linux; clearing the stale call state");
+            }
+            if connected {
+                self.reclaim_at = None;
             }
         }
         if self.desired_buds != record {
@@ -871,8 +926,10 @@ impl HandoffCoordinator {
                 exchange_id = exchange.id,
                 "Phone rejected the Buds handoff request"
             );
+            self.schedule_reclaim(now);
             return Vec::new();
         }
+        self.reclaim_at = None;
         // [FR-019] A call-reason grant leaves the media links alone.
         if exchange.reason == SwitchReason::Call {
             info!("Call-reason switch granted; not pulling A2DP to Linux");
@@ -1182,6 +1239,68 @@ mod tests {
         let effects = coordinator.on_phone_switch_response(0, adv_id, address, now);
         assert!(effects.is_empty());
         assert!(coordinator.pending_exchange().is_none());
+    }
+
+    #[test]
+    fn continuous_local_playback_reclaims_buds_after_phone_handoff() {
+        let now = Instant::now();
+        let mut coordinator = coordinator();
+        let (_exchange_id, adv_id, address) = begin_media_request(&mut coordinator, now);
+
+        let release = coordinator.on_phone_switch_request(adv_id, BUDS, REASON_MEDIA, now);
+        let release_id = match release.as_slice() {
+            [CoordinatorEffect::BeginRelease { release_id, .. }] => *release_id,
+            other => panic!("expected BeginRelease, got {other:?}"),
+        };
+        let paused = coordinator.report_release_pause(release_id, true);
+        let mut reply = paused;
+        reply.extend(coordinator.report_release_teardown(release_id, true));
+        assert!(reply.iter().any(|effect| matches!(
+            effect,
+            CoordinatorEffect::SendSwitchResponse { result: 1, .. }
+        )));
+
+        let left = coordinator.observe_buds_connection(false, None, "phone-took-buds", now);
+        assert!(
+            left.iter()
+                .any(|effect| matches!(effect, CoordinatorEffect::PauseLocalPlayback))
+        );
+        assert!(coordinator.poll_reclaim(now).is_empty());
+
+        let due = now + Duration::from_secs(12);
+        let reclaim = coordinator.poll_reclaim(due);
+        assert!(
+            reclaim
+                .iter()
+                .any(|effect| matches!(effect, CoordinatorEffect::SendSwitchRequest { .. })),
+            "continuous local playback retries the handoff after the dwell"
+        );
+
+        let reject_effects =
+            coordinator.on_phone_switch_response(0, adv_id, address, due + Duration::from_secs(1));
+        assert!(reject_effects.is_empty());
+        assert!(coordinator.pending_exchange().is_none());
+        let retry_due = due + Duration::from_secs(12);
+        assert!(
+            coordinator
+                .poll_reclaim(retry_due)
+                .iter()
+                .any(|effect| matches!(effect, CoordinatorEffect::SendSwitchRequest { .. }))
+        );
+    }
+
+    #[test]
+    fn stopped_local_playback_cancels_pending_reclaim() {
+        let now = Instant::now();
+        let mut coordinator = coordinator();
+        coordinator.observe_media(MediaObservation::AudioStarted, now);
+        coordinator.observe_buds_connection(false, None, "phone-took-buds", now);
+        coordinator.observe_media(MediaObservation::AudioStopped, now);
+        assert!(
+            coordinator
+                .poll_reclaim(now + Duration::from_secs(30))
+                .is_empty()
+        );
     }
 
     #[test]

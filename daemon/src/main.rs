@@ -997,6 +997,11 @@ async fn main() -> Result<()> {
                     )
                     .await;
                 }
+                let reclaim = coordinator.poll_reclaim(Instant::now());
+                if !reclaim.is_empty() {
+                    let ctx = wiring.effect_context(transport.advertiser_sender(), None);
+                    run_effects(reclaim, &ctx, &mut coordinator).await;
+                }
             }
             Some(media_event) = media_rx.recv() => {
                 handle_media_event(
