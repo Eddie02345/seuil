@@ -730,6 +730,11 @@ async fn main() -> Result<()> {
     call_state_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     call_state_timer.tick().await;
     let mut last_hfp_call: Option<bool> = None;
+    // Another Seuil host currently advertises that it owns the Buds. While it
+    // does, suppress this host's phone-facing advertisement so the phone sees
+    // only the owner as the Auto Switch peer.
+    let mut peer_buds_owner: Option<String> = None;
+    let mut local_ad_suppressed = false;
 
     // [FR-023] Refresh expiring tokens in the background without user action.
     spawn_token_refresh(
@@ -863,6 +868,14 @@ async fn main() -> Result<()> {
             }
             Some(mut ble_event) = ble_rx.recv() => {
                 if ble::is_peer_seuil_host(&ble_event) {
+                    if ble::is_peer_seuil_host_owning_buds(&ble_event, &refresh_keys) {
+                        peer_buds_owner = Some(ble_event.address.clone());
+                    } else if peer_buds_owner
+                        .as_deref()
+                        .is_some_and(|owner| owner.eq_ignore_ascii_case(&ble_event.address))
+                    {
+                        peer_buds_owner = None;
+                    }
                     if ble::is_peer_seuil_host_streaming(&ble_event) {
                         let effects = coordinator.on_peer_host_streaming(Instant::now());
                         if !effects.is_empty() {
@@ -1007,6 +1020,21 @@ async fn main() -> Result<()> {
                         &dial,
                     )
                     .await;
+                }
+                let want_suppressed = peer_buds_owner.is_some()
+                    && coordinator.desired_advertising().buds.is_none();
+                if want_suppressed != local_ad_suppressed
+                    && let Some(tx) = transport.advertiser_sender()
+                    && tx
+                        .send(ble::AdvUpdate::Suppress(want_suppressed))
+                        .await
+                        .is_ok()
+                {
+                    local_ad_suppressed = want_suppressed;
+                    info!(
+                        suppressed = want_suppressed,
+                        "Multi-host advertisement suppression changed"
+                    );
                 }
             }
             Some(media_event) = media_rx.recv() => {

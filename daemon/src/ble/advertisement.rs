@@ -1484,6 +1484,8 @@ pub async fn advertiser_loop<B: AdvertisementBackend>(
     let profile = query_capability_profile(backend).await;
     let mut audio_state = AudioState::Idle;
     let mut buds: Option<BudsAdRecord> = None;
+    let mut suppressed = false;
+    let mut registered = true;
 
     let mut carrier = register_account_state(
         backend,
@@ -1506,6 +1508,9 @@ pub async fn advertiser_loop<B: AdvertisementBackend>(
         tokio::select! {
             _ = rotation_timer.tick() => {
                 let rotated = key_derivation.refresh();
+                if !registered {
+                    continue;
+                }
                 if let Err(error) = backend.unregister().await {
                     debug!("BLE advertisement unregister before rotation failed: {error}");
                 }
@@ -1527,22 +1532,42 @@ pub async fn advertiser_loop<B: AdvertisementBackend>(
                 let rotated = key_derivation.refresh();
                 let changed = match next_update {
                     AdvUpdate::Audio(next_state) => {
-                        let changed = next_state != audio_state || rotated;
+                        let changed = next_state != audio_state;
                         audio_state = next_state;
                         changed
                     }
                     AdvUpdate::Buds(next_buds) => {
-                        let changed = next_buds != buds || rotated;
+                        let changed = next_buds != buds;
+                        if next_buds.is_some() {
+                            suppressed = false;
+                        }
                         buds = next_buds;
                         changed
                     }
+                    AdvUpdate::Suppress(next_suppressed) => {
+                        let changed = next_suppressed != suppressed;
+                        suppressed = next_suppressed;
+                        changed
+                    }
                 };
-                if !changed {
+                let want_registered = !suppressed || buds.is_some();
+                if registered == want_registered && !changed && !rotated {
                     continue;
                 }
-
-                if let Err(error) = backend.unregister().await {
-                    debug!("BLE advertisement unregister before update failed: {error}");
+                if !want_registered {
+                    if registered {
+                        if let Err(error) = backend.unregister().await {
+                            debug!("BLE advertisement unregister before suppression failed: {error}");
+                        }
+                        registered = false;
+                        info!("BLE advertisement suppressed while another host owns the Buds");
+                    }
+                    continue;
+                }
+                if registered {
+                    if let Err(error) = backend.unregister().await {
+                        debug!("BLE advertisement unregister before update failed: {error}");
+                    }
                 }
                 carrier = register_account_state(
                     backend,
@@ -1553,7 +1578,8 @@ pub async fn advertiser_loop<B: AdvertisementBackend>(
                     buds,
                 )
                 .await?;
-                info!(?audio_state, ?buds, rotated, %carrier, "BLE advertisement updated");
+                registered = true;
+                info!(?audio_state, ?buds, suppressed, rotated, %carrier, "BLE advertisement updated");
             }
         }
     }
