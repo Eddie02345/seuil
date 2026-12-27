@@ -329,6 +329,7 @@ pub async fn run_command_channel(
     // from the last select iteration, so a keepalive write does not reset it.
     let inbound_deadline = inbound_frame_deadline(timeouts.keepalive, timeouts.frame);
     let mut last_inbound = tokio::time::Instant::now();
+    let mut last_device_state: Option<Vec<u8>> = None;
 
     loop {
         let next_inbound = last_inbound + inbound_deadline;
@@ -448,6 +449,22 @@ pub async fn run_command_channel(
                     msg_type = command.msg_type,
                     "command received"
                 );
+                if packet.handler == HANDLER_AUTO_SWITCH
+                    && command.command_id == COMMAND_GET_DEVICE_STATE
+                    && command.msg_type == TYPE_RESPONSE
+                {
+                    if last_device_state.as_deref() != Some(command.payload.as_slice()) {
+                        info!(
+                            payload = %hex::encode(
+                                &command.payload[..command.payload.len().min(8)]
+                            ),
+                            len = command.payload.len(),
+                            "Phone device-state reply changed"
+                        );
+                        last_device_state = Some(command.payload.clone());
+                    }
+                    continue;
+                }
                 // Channel keepalive: answer a keep request with the same id and
                 // type 2, mirroring the phone's protocol.
                 if packet.handler == HANDLER_CHANNEL_CONTROL

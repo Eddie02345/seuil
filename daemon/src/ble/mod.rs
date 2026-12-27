@@ -29,11 +29,11 @@ pub mod l2cap;
 #[allow(unused_imports)]
 pub use advertisement::{
     AdvertisementBackend, AdvertisementCandidate, AdvertisementCarrier, AdvertiserExit,
-    AdvertiserSupervisor, BlueZAdvertisementBackend, CapabilityProfile, CapabilityQueryError,
-    FallbackReason, PowerEvent, RegistrationError, RejectionClass, SupervisorAction,
-    SupportedCapabilities, advertiser_loop, advertiser_task, carrier_order,
-    classify_registration_error, query_capability_profile, register_account_state,
-    register_candidates,
+    AdvertiserSnapshot, AdvertiserSupervisor, BlueZAdvertisementBackend, CapabilityProfile,
+    CapabilityQueryError, FallbackReason, PowerEvent, RegistrationError, RejectionClass,
+    SharedAdvertiserSnapshot, SupervisorAction, SupportedCapabilities, advertiser_loop,
+    advertiser_task, advertiser_task_with_status, carrier_order, classify_registration_error,
+    query_capability_profile, register_account_state, register_candidates,
 };
 
 /// Default L2CAP PSM advertised as the device context ID (`Coc`).
@@ -60,8 +60,6 @@ pub enum AdvUpdate {
     Audio(AudioState),
     /// The connected Buds changed: `Some` while this PC owns them.
     Buds(Option<BudsAdRecord>),
-    /// Another Seuil host owns the Buds, so suppress this host's advertisement.
-    Suppress(bool),
 }
 
 /// Offset where the LTV block starts in an account-bound advertisement.
@@ -108,8 +106,6 @@ pub struct ParsedMcfAdv {
     pub peer_network: Option<PeerNetworkContext>,
     /// L2CAP CoC PSM read from the type 1 LTV record.
     pub coc_psm: Option<u16>,
-    /// Type 3 AD record from the advertisement, when present.
-    pub advertised_buds: Option<BudsAdRecord>,
 }
 
 /// Event emitted when a Samsung MCF BLE advertisement is received
@@ -146,13 +142,6 @@ pub fn is_peer_seuil_host_streaming(event: &BleAdvEvent) -> bool {
         && event
             .context
             .is_some_and(|ctx| ctx.notification_state == NS_AUDIO_STREAMING)
-}
-
-/// True when another Seuil host advertises that it owns the connected Buds.
-pub fn is_peer_seuil_host_owning_buds(event: &BleAdvEvent, keys: &BleKeyDerivation) -> bool {
-    is_peer_seuil_host(event)
-        && parse_mcf_manufacturer_data(&event.raw_data, keys)
-            .is_some_and(|parsed| parsed.advertised_buds.is_some())
 }
 
 impl BleAdvEvent {
@@ -261,11 +250,10 @@ pub fn parse_mcf_manufacturer_data_with_bssid(
         AudioState::Disconnected
     };
 
-    let (coc_psm, ltv_context, ltv_audio_state, advertised_buds) =
-        match parse_type1_ltv(data, keys, earbud_format) {
-            Some((psm, ctx, audio, buds)) => (Some(psm), ctx, audio, buds),
-            None => (None, None, None, None),
-        };
+    let (coc_psm, ltv_context, ltv_audio_state) = match parse_type1_ltv(data, keys, earbud_format) {
+        Some((psm, ctx, audio)) => (Some(psm), ctx, audio),
+        None => (None, None, None),
+    };
 
     let context = ltv_context.or(raw_context);
     // [FR-035] Peer context exposes NS/AP as network metadata only; earbud
@@ -282,7 +270,6 @@ pub fn parse_mcf_manufacturer_data_with_bssid(
         audio_state: ltv_audio_state.unwrap_or(raw_audio_state),
         peer_network,
         coc_psm,
-        advertised_buds,
     })
 }
 
@@ -299,12 +286,7 @@ fn parse_type1_ltv(
     data: &[u8],
     keys: &BleKeyDerivation,
     earbud_format: bool,
-) -> Option<(
-    u16,
-    Option<DeviceContext>,
-    Option<AudioState>,
-    Option<BudsAdRecord>,
-)> {
+) -> Option<(u16, Option<DeviceContext>, Option<AudioState>)> {
     debug!(
         "parse_type1_ltv: keys.is_configured()={}, data.len()={}, LTV_START={}",
         keys.is_configured(),
@@ -331,7 +313,6 @@ fn parse_type1_ltv(
     }
 
     let mut decoded = None;
-    let mut advertised_buds = None;
     let mut index = LTV_START;
     while index < clear.len() {
         let header = clear[index];
@@ -396,17 +377,11 @@ fn parse_type1_ltv(
                 decoded = Some((coc, None, None));
             }
         }
-        if kind == 3 && advertised_buds.is_none() && length >= 3 {
-            advertised_buds = Some(BudsAdRecord {
-                adv_id: u16::from_be_bytes([clear[body_start], clear[body_start + 1]]),
-                flags: clear[body_start + 2],
-            });
-        }
 
         index = body_end;
     }
 
-    decoded.map(|(coc, context, audio)| (coc, context, audio, advertised_buds))
+    decoded
 }
 
 /// [FR-011] Whether the advertisement checksum at offset 2 matches the account.
@@ -428,7 +403,7 @@ pub fn advertisement_checksum_matches(data: &[u8], keys: &BleKeyDerivation) -> b
             data.starts_with(&[0x02, 0x18])
                 && matches!(
                     parse_type1_ltv(data, keys, false),
-                    Some((0x0080..=0x00FF, Some(_), _, _))
+                    Some((0x0080..=0x00FF, Some(_), _))
                 )
         }
         _ => false,

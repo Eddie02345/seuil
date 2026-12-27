@@ -53,10 +53,14 @@ phone <---------------------------> seuil <-------------------------------------
    (exactly 33 bytes accepted, 32 bytes unavailable), `SupportedSecondaryChannels`
    is non-empty, the running bluetoothd version is at or above 5.83, and BlueZ
    experimental mode is enabled (`-E` or `--experimental` on the bluetoothd
-   process). Scan response carries the full 26-byte payload without Flags AD in
-   a 30-byte manufacturer AD entry within 31 bytes, and is available only when
-   `SupportedCapabilities.MaxScnRspLen >= 30`, the running bluetoothd version
-   is at or above 5.83, and BlueZ experimental mode is enabled.
+   process). The scan-response carrier has an empty primary `ManufacturerData`
+   map and places the complete 26-byte Samsung MCF payload in scan-response
+   manufacturer data. The complete AD entry is 30 bytes (4-byte header plus
+   26-byte payload), requiring `SupportedCapabilities.MaxScnRspLen >= 30`,
+   bluetoothd 5.83 or later, and BlueZ experimental mode. HCI and Samsung MCFDS
+   behavior were verified only on Fedora Workstation 45 / BlueZ 5.88 / QCA9377 /
+   Galaxy S23 Ultra SM-S918B (Android 17/API 37, MCFDS 4.6.12.16) / Galaxy
+   Buds3 Pro. Raw Android scan callback bytes were not independently captured.
 
    Seuil resolves the running bluetoothd version from the `org.bluez` bus-name
    PID returned by `org.freedesktop.DBus.GetConnectionUnixProcessID` on
@@ -87,27 +91,28 @@ phone <---------------------------> seuil <-------------------------------------
    `/usr/share/dbus-1/interfaces/bluez/org.bluez.LEAdvertisement1.xml` files
    are inconclusive evidence, not proof the properties are absent.
 
-   Seuil tries carriers in order: extended advertising, BlueZ scan response,
+   Seuil tries carriers in order: BlueZ scan response, extended advertising,
    then the 22-byte base payload within legacy limits (29 bytes total) with a
-   base-payload fallback warning. The base fallback is reached when scan
-   response is unsupported, support is unconfirmed (including BlueZ
-   experimental mode off or unknown bluetoothd version), the capability query
-   fails, or registration is rejected after carrier-order advancement. It
-   applies only when no confirmed carrier can carry the full 26-byte payload,
-   and the 22-byte base payload remains valid without experimental mode. Logs
-   use the `advertisement.capability`, `advertisement.optional_property`,
-   `advertisement.version_probe`, `advertisement.carrier.selected`,
-   `advertisement.fallback`, and `advertisement.registration` records. Fields
-   include `query_succeeded`, `error_name`, `max_adv_len`, `max_scn_rsp_len`,
-   `optional_property_missing`, `optional_property_error_name`,
-   `optional_property_get_all_key_present`, `property`, `get_all_key_present`,
-   `bluetoothd_pid`, `bluetoothd_version`, `bluetoothd_candidate`,
-   `candidate_stage`, `version_unavailable_reason`, `reason`, `pid_lookup`,
-   `parse_outcome`, `attempted_stages`, `experimental_mode`, `carrier`,
-   `full_payload`, `payload_bytes`, `required_bytes`, `limit_bytes`, and
-   `budget`. Records carry no payload bytes, account data, or credentials. The
-   byte budgets and carrier order are in
-   [`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md) section 2.12.
+   base-payload fallback warning. Scan response is preferred because the
+   complete 26-byte envelope in a scan response is the path verified against
+   Samsung MCFDS and a phone; extended advertising remains the next confirmed
+   carrier, and the base fallback is reached when no confirmed carrier can carry
+   the full 26-byte payload (including BlueZ experimental mode off or unknown
+   bluetoothd version, capability query failure, or registration rejection
+   after carrier-order advancement). The 22-byte base payload remains valid
+   without experimental mode. Logs use the `advertisement.capability`,
+   `advertisement.optional_property`, `advertisement.version_probe`,
+   `advertisement.carrier.selected`, `advertisement.fallback`, and
+   `advertisement.registration` records. Fields include `query_succeeded`,
+   `error_name`, `max_adv_len`, `max_scn_rsp_len`, `optional_property_missing`,
+   `optional_property_error_name`, `optional_property_get_all_key_present`,
+   `property`, `get_all_key_present`, `bluetoothd_pid`, `bluetoothd_version`,
+   `bluetoothd_candidate`, `candidate_stage`, `version_unavailable_reason`,
+   `reason`, `pid_lookup`, `parse_outcome`, `attempted_stages`,
+   `experimental_mode`, `carrier`, `full_payload`, `payload_bytes`,
+   `required_bytes`, `limit_bytes`, and `budget`. Records carry no payload
+   bytes, account data, or credentials. The byte budgets and carrier order are
+   in [`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md) section 2.12.
 2. **Channel.** The phone's `mcfds` app opens an LE Credit-Based CoC on that
    PSM. Seuil authenticates with the 3-message Samsung account handshake
    (AES-256-GCM AUTH_INITIATE / AUTH_INITIATE_REPLY / AUTH_REPLY, P-256 ECDH
@@ -119,9 +124,25 @@ phone <---------------------------> seuil <-------------------------------------
    Buds when local playback starts, and releases them when the phone asks.
 4. **Audio.** PipeWire stream activity (peak above the threshold across the
    200 ms window) drives the triggers; MPRIS playback status is a secondary
-   signal and never triggers a handoff on its own. On a positive answer Seuil
-   pulls the A2DP Sink profile through BlueZ; on a release it pauses MPRIS,
-   drops A2DP/HFP, and answers the phone.
+   signal and never triggers a handoff on its own. Notification/alert roles and
+   the permanent `speech-dispatcher-dummy` stream are ignored. On a positive
+   answer Seuil pulls the A2DP Sink profile through BlueZ; on a release it
+   pauses MPRIS, drops A2DP/HFP, and answers the phone.
+
+   In SteamOS Gaming Mode, a running Steam game's held playback stream stays
+   active through silent menus, loading screens, and quiet moments instead of
+   flapping to idle; a newly focused Gamescope game also re-asserts local
+   activity. Game detection uses the PipeWire `Game` role, Steam game cgroups
+   and `reaper SteamLaunch` process ancestry, and Gamescope focus atoms when
+   the Gaming Mode session is present. The phone still arbitrates final
+   ownership; a phone handoff request always releases the Buds.
+
+   With several Seuil hosts on the same Samsung account, only the host that
+   currently owns the Buds advertises to the phone. Non-owners stay silent so
+   the phone sees one effective Auto Switch peer instead of competing
+   advertisements. Advertisement state is replayed from the coordinator after a
+   transport or advertiser restart, and a failed advertiser is retried with a
+   bounded delay rather than silently disappearing.
 
 The wire format, message ids, and field layouts are documented in
 [`docs/PROTOCOL_SPEC.md`](docs/PROTOCOL_SPEC.md).
@@ -439,6 +460,22 @@ legacy limits. When the daemon's CoC channel is active, the `coc-psm` check
 reports pass with an active-channel note and skips the second connect probe; it
 fails only when no channel is active and the connect probe fails.
 
+The user-unit line checks both enabled and active state and, while the daemon
+is live, appends a short runtime summary (audio, Buds owner, advertiser carrier,
+phone channels). For full live state, run:
+
+```sh
+seuil status
+seuil status --json
+```
+
+`seuil status` reads a small runtime snapshot written by the running daemon and
+reports the advertised audio state, Buds ownership, advertisement registration
+and carrier, open phone command channels, call state, and the last ownership/
+route record. It exits 1 when no live daemon snapshot is present. For
+`--debug` logging as well, set `RUST_LOG=seuil=debug` in a user drop-in or run
+`seuil --debug` in a terminal.
+
 The GUI doctor runs the same checks through `seuil doctor --json` and displays
 pass, info, warn, and fail lines with the next action, keeping exit codes 0, 1,
 and 2 (exit 2 means doctor failed internally and leaves stdout empty with one
@@ -449,6 +486,8 @@ redacted stderr line).
 - `seuil gui`: Desktop Mode dialog wizard. Refuses to run without a graphical
   session and writes `~/.local/share/applications/seuil-setup.desktop` on
   first start.
+- `seuil status [--json]`: current daemon state snapshot for debugging (owner,
+  audio, advertiser carrier, phone channels, call state).
 - `seuil setup --devices --json`: paired BlueZ devices for phone and Buds
   selection.
 - `seuil setup --enroll [--reauth] --json`: newline-delimited enrollment events
@@ -511,18 +550,21 @@ AES-256-GCM encrypted with a local key.
 | Symptom | Check |
 |---|---|
 | Unsure why the service does not start | `seuil doctor`; blocking lines name the next action and the exit code is 1 |
+| Need to see what the daemon is doing now | `seuil status` (or `seuil doctor`, whose user-unit line includes a runtime summary); no status means the daemon is stopped |
 | Service exits immediately | `journalctl --user -u seuil.service -n 50`; missing phone/Buds MACs point at `config.toml` |
+| Phone-initiated switching stopped after pairing a second PC | Only the PC that owns the Buds advertises now; check `seuil status` on the owner for `advertiser=registered` and carrier `scan_response` or `extended`, and make sure non-owners show cleared. On the phone, toggle Bluetooth once after pairing changes, then retest |
+| Gaming Mode audio state flickers or yields during quiet menus | Update to the build with game-held stream detection; `seuil status` should show `audio=streaming` for the game session while its stream stays RUNNING and uncorked |
 | SDP warning at startup | `sdptool` is missing; optional, the daemon continues. Install `bluez-deprecated-tools` on Arch, `bluez` on Debian/Ubuntu, or `bluez-deprecated` on Fedora to restore the check |
 | `could not read the address of hci0` | Pass the adapter MAC: `seuil setup --bt-address XX:XX:XX:XX:XX:XX` |
 | `userKeyDecrypt fail` on the phone | Re-enroll: `seuil setup --reauth` (the account key no longer matches) |
-| `base-payload fallback` warning in daemon log | The full 26-byte MCF payload with the connected Buds type-3 record could not be carried, so Seuil registered the 22-byte base payload within legacy limits. The fallback is reached when scan response is unsupported, support is unconfirmed (running bluetoothd version unknown or below 5.83, BlueZ experimental mode off or unconfirmed because the `org.bluez` PID lookup failed, or a missing adapter capability), the capability query fails (for example missing, empty, or wrong-type `SupportedCapabilities`, a present-key optional-property error, another property read error name, or a named `GetAll` failure), or registration is rejected after carrier-order advancement reaches the base-payload fallback. The 22-byte base payload remains valid without experimental mode, and the type-1 PSM record is still advertised. Check BlueZ is 5.83 or newer, enable BlueZ experimental mode (`-E` or `--experimental`) for the extended and scan-response carriers, and review `advertisement.capability`, `advertisement.optional_property`, `advertisement.version_probe`, and `advertisement.fallback` in the log |
+| `base-payload fallback` warning in daemon log | The full 26-byte MCF payload with the connected Buds type-3 record could not be carried, so Seuil registered the 22-byte base payload within legacy limits. The fallback is reached when scan response is unsupported, support is unconfirmed (running bluetoothd version unknown or below 5.83, BlueZ experimental mode off or unconfirmed because the `org.bluez` PID lookup failed, or a missing adapter capability), the capability query fails (for example missing, empty, or wrong-type `SupportedCapabilities`, a present-key optional-property error, another property read error name, or a named `GetAll` failure), or registration is rejected after carrier-order advancement reaches the base-payload fallback. The fallback is a standalone 22-byte envelope with LTV length 6 and a type-1 PSM record. It remains valid without experimental mode. Check BlueZ is 5.83 or newer, enable BlueZ experimental mode (`-E` or `--experimental`) for the extended and scan-response carriers, and review `advertisement.capability`, `advertisement.optional_property`, `advertisement.version_probe`, and `advertisement.fallback` in the log |
 | `advertisement.version_probe` warning or `bluetoothd_version` is `None` | Seuil could not resolve a parseable numeric bluetoothd version from any accessible candidate: `/proc/<pid>/exe`, absolute `/proc/<pid>/cmdline`, the known bluetoothd paths, or `PATH`. An unprivileged process may get Permission denied on `/proc/<pid>/exe --version`; Seuil skips that candidate and continues, and logs the redacted reason, PID lookup outcome, attempted candidate stages, and parse outcome only after every candidate fails. Check `/usr/libexec/bluetooth/bluetoothd --version` or `bluetoothd --version` reports 5.83 or newer and that the `org.bluez` PID lookup succeeds. A PID lookup failure also leaves experimental mode unconfirmed, so experimental carriers stay unconfirmed and the base fallback applies even when a known-path or `PATH` candidate yields 5.83 or newer |
 | `advertisement.optional_property` warning or `SupportedSecondaryChannels` read fails | Optional `SupportedSecondaryChannels` was treated as absent because the direct read returned `org.freedesktop.DBus.Error.UnknownProperty` or `org.freedesktop.DBus.Error.InvalidArgs` and `GetAll` on `org.bluez.LEAdvertisingManager1` lacked the key. Seuil logs the redacted notice with property name, D-Bus error name, and `GetAll` key-presence result, uses an empty list, keeps the capability query successful, and evaluates scan response independently. If `GetAll` contains the key, the read returns another error name, `GetAll` fails with a named error, or another property read fails, the capability query fails with that error name and the base fallback applies. Seuil never parses D-Bus error message text |
 | `Ctx={lost}` in phone logs | The advertisement type-1/type-3 records are malformed or the phone has not scanned yet; confirm the daemon registered the full 26-byte payload. If the log shows the base-payload fallback warning, the 22-byte base payload was registered because no confirmed carrier could carry the full payload, so the phone has no type-3 Buds record |
 | `os error 107` / `104` on the CoC | The phone closed the app-side socket; check the phone's `mcfds` logcat, then the keepalive and reconnect ticks in the daemon log |
 | `CONTINUITY_MSG_SPP NOT found on phone` | The phone is not exposing the Continuity SPP service yet; see the phone checklist below |
 | Buds never move | BlueZ must see the Buds as paired; the phone must be unlocked once after boot for Auto Switch |
-| No playback trigger | Check that a PipeWire playback stream is RUNNING above the peak threshold (default -60 dBFS) across the 200 ms window; `playerctl -a status` is supplementary and never triggers a handoff alone |
+| No playback trigger | Check `seuil status` and that a PipeWire playback stream is RUNNING above the peak threshold (default -60 dBFS) across the 200 ms window (or is a held Steam game stream). `playerctl -a status` is supplementary and never triggers a handoff alone; `seuil --debug` logs the probe and controller decisions |
 | Galaxy Buds4 Pro shows only one address, pairs to the wrong one, or reports `BR/EDR not supported` | Pair and select the Classic address; see [Galaxy Buds4 Pro addresses](#galaxy-buds4-pro-addresses) |
 | Phone keeps sending audio to the PC or treats the PC as a speaker/headset | Turn off Media audio and Calls for the PC on the phone; see [Phone treats the PC as a speaker or headset](#phone-treats-the-pc-as-a-speaker-or-headset) |
 

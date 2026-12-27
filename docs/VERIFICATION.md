@@ -6,19 +6,21 @@
 
 ## Current status
 
-No physical hardware run has been recorded for this issue set. All items under
-"Hardware verification checklist" remain **UNVERIFIED** until a user runs them on
-a physical Samsung phone with Galaxy Buds and a Linux host and records the
-evidence. Do not report any item passed before that run. No hardware
-verification is claimed for the revision 1.3 capability detection follow-up.
-The reporter's 2026-12-23 follow-up records only an experimental-OFF observation;
-experimental-ON and end-to-end Auto Switch behavior remain unverified.
+A partial physical hardware run was recorded on 2026-12-27 on a Steam Deck
+(SteamOS, BlueZ 5.87, experimental mode), an X1C7 Linux laptop (BlueZ 5.88,
+experimental mode off), a Galaxy A57 phone, and Galaxy Buds3 FE. It verified
+media handoff in both directions and the scan-response advertisement path;
+details are in "Live hardware run record (2026-12-27)" below. Call-priority
+hardware behavior (HW-02), route/handoff latency measurement (HW-03), and the
+full Desktop Mode GUI/SteamOS checklist remain **UNVERIFIED** as marked.
 
-No physical Steam Deck or SteamOS hardware verification is claimed for the
-Desktop Mode GUI and bootstrap delta. The live SteamOS checks in the section
-below remain **UNVERIFIED**. The design decisions for the GUI, install layout,
-drop-in policy, and portable build target are recorded in
-`docs/decisions/010-steamos-desktop-gui.md`.
+No hardware verification is claimed for the revision 1.3 capability detection
+follow-up beyond the items recorded in that live run. The reporter's 2026-12-23
+follow-up records only an experimental-OFF observation. No physical Steam Deck
+or SteamOS hardware verification is claimed for the Desktop Mode GUI and
+bootstrap delta; those live SteamOS checks remain **UNVERIFIED**. The design
+decisions for the GUI, install layout, drop-in policy, and portable build target
+are recorded in `docs/decisions/010-steamos-desktop-gui.md`.
 
 ## Hardware verification checklist (FR-040)
 
@@ -27,7 +29,7 @@ Use **VERIFIED** only after a hardware run with recorded evidence.
 
 | ID | Check | Expected result | Status |
 |---|---|---|---|
-| HW-01 | Physical both-direction Galaxy Buds handoff (phone to PC and PC to phone) | Seuil moves the Buds to the Linux PC for local playback and returns them to the phone on a phone request, with A2DP/HFP and audio routing working in both directions | **UNVERIFIED** (not run on hardware) |
+| HW-01 | Physical both-direction Galaxy Buds handoff (phone to PC and PC to phone) | Seuil moves the Buds to the Linux PC for local playback and returns them to the phone on a phone request, with A2DP/HFP and audio routing working in both directions | **VERIFIED (media handoff, Deck↔phone, 2026-12-27)**; HFP/call routing remains covered by HW-02 |
 | HW-02 | Call-priority hardware behavior | An active HFP call keeps the Buds with the call: media-reason handoff stays blocked while call-reason switching remains allowed | **UNVERIFIED** (not run on hardware) |
 | HW-03 | Route/handoff latency measurement | Record trigger, route-ready, and audible handoff times for start, stop, and release; compare media-monitor transitions against NFR-008 limits | **UNVERIFIED** (not measured on hardware) |
 
@@ -38,7 +40,9 @@ Run both directions on physical hardware:
 - **Phone to PC (PC takes the Buds):** With the Buds connected to the phone, start media on the Linux PC. Expected: Seuil sends the switch request, the phone grants it, Linux pulls the A2DP link, and the Buds play PC audio.
 - **PC to phone (Buds return to the phone):** With the Buds owned by the Linux PC, start media on the phone. Expected: the phone requests the Buds back, Seuil pauses local playback, tears down A2DP/HFP, and answers the phone; the Buds return to the phone and play phone audio.
 
-Status: **UNVERIFIED** (not run on hardware).
+Status: **VERIFIED for media handoff between the Steam Deck and the Galaxy A57
+on 2026-12-27** (see live run record below). Laptop host-initiated pull was
+also observed. Call/HFP behavior is tracked separately under HW-02.
 
 ### HW-02: Call-priority hardware behavior
 
@@ -77,6 +81,42 @@ When running the checklist, record:
 - `journalctl --user -u seuil.service -f` timestamps for the route-readiness and ownership records, and `seuil doctor` output.
 
 This section currently has no hardware run record.
+
+## Live hardware run record (2026-12-27)
+
+- **Hosts:** Steam Deck (`steamdeck`, SteamOS, BlueZ 5.87, bluetoothd with
+  `--experimental`), X1C7 laptop (BlueZ 5.88, experimental mode off), Galaxy A57
+  phone (One UI, Samsung MCFDS), Galaxy Buds3 FE.
+- **Build:** `feat/steamdeck-gui-setup` development build after `v1.0.2-rc.5`
+  with scan-response preference, owner-only advertising, runtime status, and
+  game-held stream detection.
+- **Host-initiated phone to PC:** Deck logs show `Requesting Buds handoff from
+  the phone ... reason="media"`, `Phone answered ... result=1`, then `Pulled
+  the Buds A2DP link ... attempt=1` (e.g. 15:24:13–15:24:16 UTC on the test
+  build). Laptop logs show the same sequence for laptop pulls.
+- **Phone-initiated PC to phone:** With both laptop and Deck services active
+  and the laptop advertisement cleared, Deck selected
+  `carrier=scan_response ... full_payload=true` and received
+  `Phone requested a Buds handoff ... reason=1` at 14:47:18, 14:49:25, and
+  14:54:12 UTC; the user confirmed the Buds switched to the phone. Earlier
+  `carrier=extended` runs failed until the phone's Bluetooth was toggled.
+- **Multi-host:** owner Deck advertised `scan_response` with
+  `buds=Some(BudsAdRecord { adv_id: 38376, flags: 108 })`; non-owner laptop
+  reported `advertiser: cleared` in `seuil status`. The laptop restart bug that
+  re-enabled a non-owner advertisement was reproduced in logs before the fix
+  and not observed after.
+- **Game-held silent stream:** a silent 10 s WAV played on Deck with
+  `PULSE_PROP_media.role=Game` produced `local audio: streaming`, requested and
+  pulled the Buds, and advertised `carrier=scan_response` with the Buds record;
+  after the stream ended, status returned to `idle` while retaining ownership.
+  This verifies PipeWire `Game`-role hold behavior on real hardware, not an
+  actual SteamOS Gaming Mode session.
+- **Runtime diagnostics:** `seuil status` reported the live snapshot on both
+  hosts; `seuil doctor` reported the user unit active with a runtime summary.
+- **Still unverified:** actual Gamescope/X11 focus atoms in SteamOS Gaming
+  Mode, silent menu/loading transitions under a real game, Gamescope focus
+  acquisition, `get-device-state` reply semantics, call-priority behavior,
+  latency measurements, and the Desktop Mode GUI/SteamOS bootstrap checklist.
 
 ## SteamOS Desktop Mode GUI and bootstrap checks
 

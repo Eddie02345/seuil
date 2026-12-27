@@ -23,9 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use zbus::MessageStream;
 use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedValue, Value};
-use zbus::MessageStream;
 
 #[path = "../src/protocol/mod.rs"]
 mod protocol;
@@ -42,11 +42,11 @@ mod ble;
 use auth::ble_keys::BleKeyDerivation;
 use ble::advertisement::{
     AdvertisementBackend, AdvertisementCandidate, AdvertisementCarrier, AdvertiserExit,
-    AdvertiserSupervisor, BASE_PAYLOAD_LEN, BluetoothdCandidateStage, BluetoothdVersionCandidate,
-    BluetoothdVersionProbe, BlueZAdvertisementBackend, CapabilityProfile, CapabilityQueryError,
-    ERR_ALREADY_EXISTS, ERR_DBUS_INVALID_ARGS, ERR_IN_PROGRESS, ERR_INVALID_ARGUMENTS,
-    ERR_NOT_PERMITTED, ERR_NOT_READY, ERR_NOT_SUPPORTED, FLAGS_AD_LEN, FULL_PAYLOAD_LEN,
-    FallbackReason, LE_ADVERTISING_MANAGER_INTERFACE, LEGACY_ADV_MAX_LEN,
+    AdvertiserSupervisor, BASE_PAYLOAD_LEN, BlueZAdvertisementBackend, BluetoothdCandidateStage,
+    BluetoothdVersionCandidate, BluetoothdVersionProbe, CandidateBuildError, CapabilityProfile,
+    CapabilityQueryError, ERR_ALREADY_EXISTS, ERR_DBUS_INVALID_ARGS, ERR_IN_PROGRESS,
+    ERR_INVALID_ARGUMENTS, ERR_NOT_PERMITTED, ERR_NOT_READY, ERR_NOT_SUPPORTED, FLAGS_AD_LEN,
+    FULL_PAYLOAD_LEN, FallbackReason, LE_ADVERTISING_MANAGER_INTERFACE, LEGACY_ADV_MAX_LEN,
     LEGACY_MANUFACTURER_PAYLOAD_MAX_LEN, MANUFACTURER_AD_HEADER_LEN, OptionalSecondaryChannels,
     PowerEvent, RegistrationError, RejectionClass, RuntimeBlueZEvidence,
     SCAN_RESPONSE_FULL_ENTRY_LEN, SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY, SCAN_RESPONSE_MAX_LEN,
@@ -301,7 +301,7 @@ fn extended_and_scan_profile() -> CapabilityProfile {
 }
 
 fn extended_only_profile() -> CapabilityProfile {
-    CapabilityProfile::from_capabilities(confirmed_capabilities(60, 29, &["2M"]))
+    CapabilityProfile::from_capabilities(confirmed_capabilities(60, 7, &["2M"]))
 }
 
 fn scan_only_profile() -> CapabilityProfile {
@@ -309,7 +309,7 @@ fn scan_only_profile() -> CapabilityProfile {
 }
 
 fn neither_profile() -> CapabilityProfile {
-    CapabilityProfile::from_capabilities(confirmed_capabilities(31, 29, &[]))
+    CapabilityProfile::from_capabilities(confirmed_capabilities(31, 7, &[]))
 }
 
 fn owned(value: Value<'static>) -> OwnedValue {
@@ -335,6 +335,13 @@ fn base_payload() -> Vec<u8> {
 
 fn full_payload() -> Vec<u8> {
     vec![0x26; FULL_PAYLOAD_LEN]
+}
+
+fn primary_payload(candidate: &AdvertisementCandidate) -> &[u8] {
+    candidate
+        .manufacturer_data
+        .as_deref()
+        .expect("candidate carries primary manufacturer data")
 }
 
 fn accepted() -> Result<(), RegistrationError> {
@@ -447,9 +454,7 @@ fn run_ble_child(test_name: &str, envs: &[(&str, &OsStr)]) {
     for (key, value) in envs {
         command.env(key, value);
     }
-    let output = command
-        .output()
-        .expect("spawn the isolated ble child test");
+    let output = command.output().expect("spawn the isolated ble child test");
     assert!(
         output.status.success(),
         "ble child test {test_name} failed\nstdout:\n{}\nstderr:\n{}",
@@ -630,9 +635,7 @@ struct FakeAdvertisingManager {
 #[async_trait::async_trait]
 impl zbus::object_server::Interface for FakeAdvertisingManager {
     fn name() -> zbus::names::InterfaceName<'static> {
-        zbus::names::InterfaceName::from_static_str_unchecked(
-            "org.bluez.LEAdvertisingManager1",
-        )
+        zbus::names::InterfaceName::from_static_str_unchecked("org.bluez.LEAdvertisingManager1")
     }
 
     async fn get(
@@ -736,7 +739,13 @@ async fn capability_query_precedes_first_registration() {
     let bt_address = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
     tx.send(AdvUpdate::Audio(AudioState::Streaming))
         .await
-        .expect("send initial state update");
+        .expect("send initial audio state");
+    tx.send(AdvUpdate::Buds(Some(BudsAdRecord {
+        adv_id: 0x1234,
+        flags: 0x6C,
+    })))
+    .await
+    .expect("send initial Buds ownership so the host advertises");
 
     let handle = tokio::spawn(async move {
         advertiser_loop(&backend_for_loop, &mut keys, &mut rx, bt_address).await
@@ -867,11 +876,11 @@ fn legacy_budget_accepts_exact_boundary_and_rejects_oversize() {
 
 /// [SCN-006 | SCN-007 | SCN-008 | spec-ble-advertisement | FR-042 | UR-013 |
 /// BR-009 | BT-003]
-/// Scan response budgets: Flags AD is omitted; 26-byte payload yields a
-/// 30-byte entry; 31-byte entry (27-byte payload) accepted; 32-byte entry
-/// (28-byte payload) rejected.
+/// Generic manufacturer AD-entry sizing includes the 4-byte manufacturer
+/// header and omits Flags AD. Carrier capability uses a distinct 30-byte
+/// threshold for the complete 26-byte envelope.
 #[test]
-fn scan_response_budget_omits_flags_and_checks_31_byte_entry() {
+fn scan_response_entry_length_includes_manufacturer_header() {
     assert_eq!(scan_response_entry_len(26), 30);
     assert_eq!(SCAN_RESPONSE_FULL_ENTRY_LEN, 30);
     assert_eq!(scan_response_entry_len(26), 26 + MANUFACTURER_AD_HEADER_LEN);
@@ -885,16 +894,18 @@ fn scan_response_budget_omits_flags_and_checks_31_byte_entry() {
     let full = validate_scan_response_manufacturer_payload(AdvertisementCarrier::ScanResponse, 26)
         .expect("30-byte scan response entry fits 31 bytes");
     assert_eq!(full.payload_bytes, 26);
-    assert_eq!(full.total_bytes, 30);
+    assert_eq!(full.total_bytes, SCAN_RESPONSE_FULL_ENTRY_LEN);
 
     let exact = validate_scan_response_manufacturer_payload(AdvertisementCarrier::ScanResponse, 27)
         .expect("31-byte scan response entry is accepted");
     assert_eq!(exact.total_bytes, SCAN_RESPONSE_MAX_LEN);
+    assert_eq!(exact.total_bytes, 31);
 
     let over = validate_scan_response_manufacturer_payload(AdvertisementCarrier::ScanResponse, 28)
         .expect_err("32-byte scan response entry is rejected");
     assert_eq!(over.payload_bytes, 28);
     assert_eq!(over.carrier, AdvertisementCarrier::ScanResponse);
+    assert_eq!(over.required_bytes, 32);
     assert!(over.required_bytes > over.limit_bytes);
 
     let empty = validate_scan_response_manufacturer_payload(AdvertisementCarrier::ScanResponse, 0)
@@ -931,7 +942,7 @@ fn extended_budget_honors_max_adv_len() {
 /// [SCN-009 | SCN-010 | SCN-011 | SCN-012 | SCN-025 | SCN-026 | SCN-027 |
 /// SCN-028 | SCN-033 | spec-ble-advertisement | FR-043 | UR-013 | BR-009 |
 /// NFR-011 | BT-004 | BT-005 | BT-009]
-/// Carrier order is always extended, scan response, then 22-byte base
+/// Carrier order is always scan response, extended, then 22-byte base
 /// fallback when a full payload exists; a base-only payload uses LegacyBase.
 #[test]
 fn carrier_order_follows_fr043_across_profiles() {
@@ -939,8 +950,8 @@ fn carrier_order_follows_fr043_across_profiles() {
 
     assert_eq!(
         carrier_order(&extended_and_scan_profile(), true),
-        vec![Extended, ScanResponse, BaseFallback],
-        "extended is preferred when both carriers are confirmed"
+        vec![ScanResponse, Extended, BaseFallback],
+        "scan response is preferred when both carriers are confirmed"
     );
     assert_eq!(
         carrier_order(&extended_only_profile(), true),
@@ -1010,7 +1021,7 @@ fn capability_profile_derivation_boundaries_and_predicates() {
         "MaxScnRspLen below 30 disables scan response"
     );
     let extended_with_small_scan =
-        CapabilityProfile::from_capabilities(confirmed_capabilities(60, 29, &["2M"]));
+        CapabilityProfile::from_capabilities(confirmed_capabilities(60, 7, &["2M"]));
     assert!(extended_with_small_scan.extended_advertising_available);
     assert!(!extended_with_small_scan.scan_response_available);
     assert!(extended_with_small_scan.experimental_mode_enabled);
@@ -1157,7 +1168,7 @@ fn experimental_property_confirmation_requires_runtime_evidence() {
     assert!(!confirm_experimental_property(
         Some("5.88"),
         true,
-        Some(29),
+        Some(7),
         &channels,
         SCAN_RESPONSE_MANUFACTURER_DATA_PROPERTY
     ));
@@ -1651,7 +1662,10 @@ fn parse_supported_secondary_channels_optional_contract() {
         None,
     )
     .expect_err("error name merely containing UnknownProperty must not become absent");
-    assert_eq!(err.error_name, "org.example.Error.UnknownProperty.Description");
+    assert_eq!(
+        err.error_name,
+        "org.example.Error.UnknownProperty.Description"
+    );
     let err = parse_supported_secondary_channels(
         None,
         Some("org.example.Error.Failed"),
@@ -1726,14 +1740,13 @@ fn bluetoothd_version_candidates_follow_ordered_resolution_contract() {
     }
 
     // PID lookup failure skips both proc candidates and keeps the rest.
-    let without_pid = bluetoothd_version_candidates(None, Some(proc_exe), Some(cmdline), Some(path_env));
+    let without_pid =
+        bluetoothd_version_candidates(None, Some(proc_exe), Some(cmdline), Some(path_env));
     assert!(
-        without_pid
-            .iter()
-            .all(|candidate| !matches!(
-                candidate.stage,
-                BluetoothdCandidateStage::ProcExe | BluetoothdCandidateStage::ProcCmdline
-            )),
+        without_pid.iter().all(|candidate| !matches!(
+            candidate.stage,
+            BluetoothdCandidateStage::ProcExe | BluetoothdCandidateStage::ProcCmdline
+        )),
         "PID lookup failure must omit both /proc/<pid> candidates: {without_pid:?}"
     );
     let expected_without_pid = expected[2..].to_vec();
@@ -1805,10 +1818,8 @@ async fn probe_bluetoothd_version_skips_bad_candidates_and_uses_first_parseable(
         .write_script("later", "echo 'bluetoothd 6.0'")
         .expect("write later parseable script");
 
-    let candidate = |path: PathBuf, stage: BluetoothdCandidateStage| BluetoothdVersionCandidate {
-        path,
-        stage,
-    };
+    let candidate =
+        |path: PathBuf, stage: BluetoothdCandidateStage| BluetoothdVersionCandidate { path, stage };
     let candidates = vec![
         candidate(missing, BluetoothdCandidateStage::ProcExe),
         candidate(failing, BluetoothdCandidateStage::ProcCmdline),
@@ -1895,10 +1906,8 @@ async fn probe_bluetoothd_version_all_candidates_fail_leaves_unknown_redacted() 
     let non_utf8 = dir
         .write_script("non-utf8", "printf '\\377\\376\\n'")
         .expect("write non-utf8 script");
-    let candidate = |path: PathBuf, stage: BluetoothdCandidateStage| BluetoothdVersionCandidate {
-        path,
-        stage,
-    };
+    let candidate =
+        |path: PathBuf, stage: BluetoothdCandidateStage| BluetoothdVersionCandidate { path, stage };
     let candidates = vec![
         candidate(missing, BluetoothdCandidateStage::ProcExe),
         candidate(failing, BluetoothdCandidateStage::ProcCmdline),
@@ -1950,7 +1959,9 @@ async fn probe_bluetoothd_version_all_candidates_fail_leaves_unknown_redacted() 
     let evidence = RuntimeBlueZEvidence {
         bluetoothd_pid: Some(4321),
         bluetoothd_version: probe.version.clone(),
-        bluetoothd_candidate: probe.candidate_stage.map(|stage| stage.as_str().to_string()),
+        bluetoothd_candidate: probe
+            .candidate_stage
+            .map(|stage| stage.as_str().to_string()),
         version_unavailable_reason: probe.version_unavailable_reason.clone(),
         experimental_mode: true,
         installed_xml_files_present: false,
@@ -1980,8 +1991,8 @@ async fn probe_bluetoothd_version_all_candidates_fail_leaves_unknown_redacted() 
     let candidates = backend.candidates();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
-    assert_eq!(candidates[0].manufacturer_data, base);
-    assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&candidates[0]), base);
+    assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
     let text = logs.text();
     let lower = text.to_ascii_lowercase();
     assert!(lower.contains(AdvertisementCarrier::BaseFallback.as_str()));
@@ -2076,8 +2087,8 @@ async fn bluetoothd_numeric_version_threshold_accepts_5_83_rejects_5_82_accepts_
     assert_eq!(selected, AdvertisementCarrier::BaseFallback);
     let candidates = backend.candidates();
     assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].manufacturer_data, base);
-    assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&candidates[0]), base);
+    assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
     assert!(candidates[0].validate(31).is_ok());
     let lower = logs.text().to_ascii_lowercase();
     assert!(lower.contains(AdvertisementCarrier::BaseFallback.as_str()));
@@ -2173,8 +2184,8 @@ async fn pid_lookup_failure_omits_proc_candidates_and_falls_back_despite_version
     let candidates = backend.candidates();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
-    assert_eq!(candidates[0].manufacturer_data, base);
-    assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&candidates[0]), base);
+    assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
     let lower = logs.text().to_ascii_lowercase();
     assert!(lower.contains(AdvertisementCarrier::BaseFallback.as_str()));
     assert!(lower.contains(FallbackReason::ScanResponseSupportUnconfirmed.as_str()));
@@ -2213,12 +2224,13 @@ async fn optional_property_read_value_kept_and_missing_key_keeps_scan_response_i
     let backend = ScriptedBackend::new().with_register_repeat(accepted());
     let selected = register_candidates(&backend, &profile, base_payload(), Some(full_payload()))
         .await
-        .expect("extended advertising selected from kept optional value");
-    assert_eq!(selected, AdvertisementCarrier::Extended);
+        .expect("scan response selected while extended remains available from kept optional value");
+    assert_eq!(selected, AdvertisementCarrier::ScanResponse);
     let candidates = backend.candidates();
     assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].carrier, AdvertisementCarrier::Extended);
-    assert_eq!(candidates[0].secondary_channel.as_deref(), Some("2M"));
+    assert_eq!(candidates[0].carrier, AdvertisementCarrier::ScanResponse);
+    assert!(candidates[0].manufacturer_data.is_none());
+    assert_eq!(candidates[0].secondary_channel, None);
 
     // InvalidArgs with GetAll lacking the key: empty list, notice state, and
     // scan response evaluated independently.
@@ -2260,6 +2272,7 @@ async fn optional_property_read_value_kept_and_missing_key_keeps_scan_response_i
         candidates[0].scan_response_manufacturer_data,
         Some(full_payload())
     );
+    assert!(candidates[0].manufacturer_data.is_none());
 }
 
 /// [SCN-055 | SCN-056 | SCN-057 | SCN-058 | SCN-052 | SCN-033 | SCN-046 |
@@ -2303,9 +2316,9 @@ async fn capability_query_dbus_errors_preserve_name_and_select_base_fallback() {
             AdvertisementCarrier::BaseFallback,
             "{error_name}"
         );
-        assert_eq!(candidates[0].manufacturer_data, base, "{error_name}");
+        assert_eq!(primary_payload(&candidates[0]), base, "{error_name}");
         assert_eq!(
-            candidates[0].manufacturer_data.len(),
+            primary_payload(&candidates[0]).len(),
             BASE_PAYLOAD_LEN,
             "{error_name}"
         );
@@ -2334,7 +2347,7 @@ async fn capability_query_dbus_errors_preserve_name_and_select_base_fallback() {
 #[tokio::test]
 async fn register_candidates_selects_extended_for_full_payload() {
     let backend = ScriptedBackend::new().with_register_repeat(accepted());
-    let profile = extended_and_scan_profile();
+    let profile = extended_only_profile();
     let base = base_payload();
     let full = full_payload();
 
@@ -2347,7 +2360,7 @@ async fn register_candidates_selects_extended_for_full_payload() {
     assert_eq!(candidates.len(), 1);
     let candidate = &candidates[0];
     assert_eq!(candidate.carrier, AdvertisementCarrier::Extended);
-    assert_eq!(candidate.manufacturer_data, full);
+    assert_eq!(primary_payload(candidate), full);
     assert_eq!(candidate.scan_response_manufacturer_data, None);
     assert_eq!(candidate.secondary_channel.as_deref(), Some("2M"));
     assert!(candidate.has_experimental_properties());
@@ -2357,13 +2370,12 @@ async fn register_candidates_selects_extended_for_full_payload() {
 
 /// [SCN-011 | SCN-026 | spec-ble-advertisement | FR-043 | UR-013 | BR-009 |
 /// NFR-011 | BT-005 | TC-004]
-/// Scan response carries the full 26-byte payload in
-/// ScanResponseManufacturerData while ManufacturerData carries the valid
-/// 22-byte base advertisement within legacy limits.
+/// The complete envelope fits in scan-response data, while primary data is
+/// absent.
 #[tokio::test]
-async fn register_candidates_selects_scan_response_with_valid_base() {
+async fn register_candidates_selects_complete_scan_response_envelope() {
     let backend = ScriptedBackend::new().with_register_repeat(accepted());
-    let profile = scan_only_profile();
+    let profile = CapabilityProfile::from_capabilities(confirmed_capabilities(31, 30, &[]));
     let base = base_payload();
     let full = full_payload();
 
@@ -2376,18 +2388,14 @@ async fn register_candidates_selects_scan_response_with_valid_base() {
     assert_eq!(candidates.len(), 1);
     let candidate = &candidates[0];
     assert_eq!(candidate.carrier, AdvertisementCarrier::ScanResponse);
-    assert_eq!(candidate.manufacturer_data, base);
-    assert_eq!(candidate.scan_response_manufacturer_data, Some(full));
+    assert_eq!(candidate.manufacturer_data, None);
+    assert_eq!(
+        candidate.scan_response_manufacturer_data.as_deref(),
+        Some(full.as_slice())
+    );
     assert_eq!(candidate.secondary_channel, None);
     assert!(candidate.has_experimental_properties());
     assert!(candidate.validate(31).is_ok());
-    assert!(
-        validate_legacy_manufacturer_payload(
-            AdvertisementCarrier::LegacyBase,
-            candidate.manufacturer_data.len()
-        )
-        .is_ok()
-    );
     assert_eq!(
         scan_response_entry_len(
             candidate
@@ -2398,6 +2406,105 @@ async fn register_candidates_selects_scan_response_with_valid_base() {
         ),
         30
     );
+}
+
+#[tokio::test]
+async fn malformed_full_payloads_skip_full_carriers_and_use_valid_base_fallback() {
+    for malformed_len in [0, FULL_PAYLOAD_LEN - 1, FULL_PAYLOAD_LEN + 1, 65] {
+        let logs = CapturedLogs::new();
+        let _guard = capture_guard(&logs);
+        let backend = ScriptedBackend::new().with_register_repeat(accepted());
+        let base = base_payload();
+        let selected = register_candidates(
+            &backend,
+            &extended_and_scan_profile(),
+            base.clone(),
+            Some(vec![0xAA; malformed_len]),
+        )
+        .await
+        .expect("malformed full payload should use a valid base fallback");
+
+        assert_eq!(selected, AdvertisementCarrier::BaseFallback);
+        let candidates = backend.candidates();
+        assert_eq!(
+            candidates.len(),
+            1,
+            "malformed full data is never submitted"
+        );
+        assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
+        assert_eq!(primary_payload(&candidates[0]), base);
+        assert!(candidates[0].scan_response_manufacturer_data.is_none());
+
+        let text = logs.text().to_ascii_lowercase();
+        let invalid_lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("outcome=invalid_payload"))
+            .collect();
+        assert_eq!(
+            invalid_lines.len(),
+            2,
+            "both full-payload carriers must reject malformed length {malformed_len}: {text}"
+        );
+        assert!(invalid_lines.iter().all(|line| {
+            line.contains("payload_status=\"malformed\"")
+                && !line.contains("required_bytes")
+                && !line.contains("limit_bytes")
+        }));
+        assert!(!text.contains("payload_size_rejected"), "{text}");
+        assert!(!text.contains("oversize_rejected_locally"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn missing_full_payload_uses_base_mode_without_invalid_payload_diagnostic() {
+    let logs = CapturedLogs::new();
+    let _guard = capture_guard(&logs);
+    let backend = ScriptedBackend::new().with_register_repeat(accepted());
+    let base = base_payload();
+
+    let selected = register_candidates(&backend, &extended_and_scan_profile(), base.clone(), None)
+        .await
+        .expect("a missing full payload selects the ordinary legacy-base mode");
+
+    assert_eq!(selected, AdvertisementCarrier::LegacyBase);
+    let candidates = backend.candidates();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(primary_payload(&candidates[0]), base);
+    assert!(candidates[0].scan_response_manufacturer_data.is_none());
+    assert!(!logs.text().contains("invalid_payload"));
+}
+
+#[tokio::test]
+async fn malformed_base_fallback_stops_with_invalid_payload_failure() {
+    let logs = CapturedLogs::new();
+    let _guard = capture_guard(&logs);
+    for malformed_len in [0, BASE_PAYLOAD_LEN - 1, BASE_PAYLOAD_LEN + 1] {
+        logs.clear();
+        let backend = ScriptedBackend::new().with_register_repeat(accepted());
+        let exit = register_candidates(
+            &backend,
+            &neither_profile(),
+            vec![0xBB; malformed_len],
+            Some(full_payload()),
+        )
+        .await
+        .expect_err("malformed base fallback must stop advertisement construction");
+
+        assert_eq!(
+            exit,
+            AdvertiserExit::CandidateBuildFailed {
+                carrier: AdvertisementCarrier::BaseFallback,
+                class: RejectionClass::InvalidPayload,
+            }
+        );
+        assert_eq!(backend.register_count(), 0);
+        let text = logs.text().to_ascii_lowercase();
+        assert!(text.contains("outcome=invalid_payload"), "{text}");
+        assert!(text.contains("expected_bytes=22"), "{text}");
+        assert!(!text.contains("oversize_rejected_locally"), "{text}");
+        assert!(!text.contains("required_bytes"), "{text}");
+        assert!(!text.contains("limit_bytes"), "{text}");
+    }
 }
 
 /// [SCN-012 | SCN-014 | SCN-027 | SCN-030 | spec-ble-advertisement | FR-042 |
@@ -2423,13 +2530,13 @@ async fn register_candidates_falls_back_to_base_payload_with_warning() {
     assert_eq!(candidates.len(), 1);
     let candidate = &candidates[0];
     assert_eq!(candidate.carrier, AdvertisementCarrier::BaseFallback);
-    assert_eq!(candidate.manufacturer_data, base);
+    assert_eq!(primary_payload(candidate), base);
     assert_eq!(candidate.scan_response_manufacturer_data, None);
     assert_eq!(candidate.secondary_channel, None);
     assert!(!candidate.has_experimental_properties());
-    assert_eq!(candidate.manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(candidate).len(), BASE_PAYLOAD_LEN);
     assert_eq!(
-        legacy_advertising_total_len(candidate.manufacturer_data.len()),
+        legacy_advertising_total_len(primary_payload(candidate).len()),
         29
     );
     assert!(candidate.validate(31).is_ok());
@@ -2487,7 +2594,7 @@ async fn unconfirmed_scan_response_support_skips_experimental_carrier() {
     let candidates = backend.candidates();
     assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
     assert!(!candidates[0].has_experimental_properties());
-    assert_eq!(candidates[0].manufacturer_data, base);
+    assert_eq!(primary_payload(&candidates[0]), base);
     assert_eq!(candidates[0].scan_response_manufacturer_data, None);
 
     let text = logs.text().to_ascii_lowercase();
@@ -2512,10 +2619,27 @@ async fn rejected_scan_response_property_advances_to_base_fallback() {
     let backend = ScriptedBackend::new()
         .with_register_results(vec![rejected(ERR_INVALID_ARGUMENTS), accepted()]);
     let profile = scan_only_profile();
-    let base = base_payload();
-    let full = full_payload();
+    let keys = BleKeyDerivation::new(SECRET_KEY.to_vec());
+    let base = ble::build_mcf_base_advertisement_with_account(
+        DEVICE_KIND_BUDS,
+        AudioState::Idle,
+        &keys,
+        [0; 6],
+        0x0080,
+    );
+    let full = ble::build_mcf_advertisement_with_account(
+        DEVICE_KIND_BUDS,
+        AudioState::Idle,
+        &keys,
+        [0; 6],
+        0x0080,
+        Some(BudsAdRecord {
+            adv_id: 0xB601,
+            flags: 0x6C,
+        }),
+    );
 
-    let selected = register_candidates(&backend, &profile, base.clone(), Some(full))
+    let selected = register_candidates(&backend, &profile, base.clone(), Some(full.clone()))
         .await
         .expect("scan response rejection must fall back to base");
 
@@ -2526,11 +2650,26 @@ async fn rejected_scan_response_property_advances_to_base_fallback() {
     assert!(candidates[0].has_experimental_properties());
     assert_eq!(candidates[1].carrier, AdvertisementCarrier::BaseFallback);
     assert!(!candidates[1].has_experimental_properties());
-    assert_eq!(candidates[1].manufacturer_data, base);
+    assert_eq!(primary_payload(&candidates[1]), base);
     assert_eq!(
         classify_registration_error(Some(ERR_INVALID_ARGUMENTS), true),
         RejectionClass::CapabilityRejected
     );
+
+    assert_eq!(
+        candidates[0].scan_response_manufacturer_data.as_deref(),
+        Some(full.as_slice())
+    );
+    assert_eq!(primary_payload(&candidates[1]).len(), 22);
+    assert!(candidates[1].scan_response_manufacturer_data.is_none());
+    let parsed_full =
+        ble::parse_mcf_manufacturer_data(&full, &keys).expect("full MCF payload parses");
+    let parsed_base =
+        ble::parse_mcf_manufacturer_data(&base, &keys).expect("base MCF payload parses");
+    assert_eq!(parsed_full.device_type, DeviceType::Buds);
+    assert_eq!(parsed_base.device_type, DeviceType::Buds);
+    assert_eq!(parsed_full.audio_state, AudioState::Idle);
+    assert_eq!(parsed_base.audio_state, AudioState::Idle);
 
     let text = logs.text().to_ascii_lowercase();
     assert!(
@@ -2553,10 +2692,10 @@ async fn rejected_scan_response_property_advances_to_base_fallback() {
 
 /// [SCN-018 | SCN-009 | SCN-011 | SCN-047 | spec-ble-advertisement | FR-043 | FR-044 |
 /// UR-013 | BR-009 | BT-004 | BT-005 | BT-006 | TC-004 | TC-005]
-/// Extended advertising capability rejection advances in FR-043 order to scan
-/// response when confirmed, without a backoff retry loop.
+/// Scan-response capability rejection advances in carrier order to extended
+/// advertising when confirmed, without a backoff retry loop.
 #[tokio::test]
-async fn extended_capability_rejection_advances_to_scan_response() {
+async fn scan_response_capability_rejection_advances_to_extended() {
     let backend =
         ScriptedBackend::new().with_register_results(vec![rejected(ERR_NOT_SUPPORTED), accepted()]);
     let profile = extended_and_scan_profile();
@@ -2565,13 +2704,13 @@ async fn extended_capability_rejection_advances_to_scan_response() {
 
     let selected = register_candidates(&backend, &profile, base, Some(full))
         .await
-        .expect("extended rejection advances to scan response");
+        .expect("scan-response rejection advances to extended");
 
-    assert_eq!(selected, AdvertisementCarrier::ScanResponse);
+    assert_eq!(selected, AdvertisementCarrier::Extended);
     let candidates = backend.candidates();
     assert_eq!(candidates.len(), 2);
-    assert_eq!(candidates[0].carrier, AdvertisementCarrier::Extended);
-    assert_eq!(candidates[1].carrier, AdvertisementCarrier::ScanResponse);
+    assert_eq!(candidates[0].carrier, AdvertisementCarrier::ScanResponse);
+    assert_eq!(candidates[1].carrier, AdvertisementCarrier::Extended);
     assert_eq!(backend.unregister_count(), 0);
 }
 
@@ -2662,24 +2801,24 @@ async fn legacy_payload_size_rejection_does_not_retry() {
 
 /// [SCN-005 | SCN-003 | SCN-017 | spec-ble-advertisement | FR-042 | FR-044 |
 /// UR-013 | BR-009 | BT-002 | TC-002]
-/// Locally oversize legacy candidates are rejected before any BlueZ
-/// submission, including both the base-only and fallback paths.
+/// Malformed legacy payloads are rejected distinctly from carrier-budget
+/// failures before any BlueZ submission.
 #[tokio::test]
-async fn local_oversize_legacy_payload_is_never_submitted() {
+async fn malformed_legacy_payload_is_never_submitted() {
     let logs = CapturedLogs::new();
     let _guard = capture_guard(&logs);
     let backend = ScriptedBackend::new().with_register_repeat(accepted());
     let profile = neither_profile();
-    let oversize_base = vec![0x25; 25];
+    let malformed_base = vec![0x25; 25];
 
-    let exit = register_candidates(&backend, &profile, oversize_base.clone(), None)
+    let exit = register_candidates(&backend, &profile, malformed_base, None)
         .await
-        .expect_err("25-byte legacy payload must be rejected locally");
+        .expect_err("non-22-byte legacy payload must be rejected locally");
     assert_eq!(
         exit,
-        AdvertiserExit::RegistrationFailed {
+        AdvertiserExit::CandidateBuildFailed {
             carrier: AdvertisementCarrier::LegacyBase,
-            class: RejectionClass::PayloadSizeRejected,
+            class: RejectionClass::InvalidPayload,
         }
     );
     assert_eq!(
@@ -2692,22 +2831,22 @@ async fn local_oversize_legacy_payload_is_never_submitted() {
     let exit = register_candidates(
         &fallback_backend,
         &profile,
-        oversize_base,
+        vec![0x25; BASE_PAYLOAD_LEN + 1],
         Some(full_payload()),
     )
     .await
-    .expect_err("oversize base fallback payload must be rejected locally");
+    .expect_err("malformed base fallback payload must be rejected locally");
     assert_eq!(
         exit,
-        AdvertiserExit::RegistrationFailed {
+        AdvertiserExit::CandidateBuildFailed {
             carrier: AdvertisementCarrier::BaseFallback,
-            class: RejectionClass::PayloadSizeRejected,
+            class: RejectionClass::InvalidPayload,
         }
     );
     assert_eq!(
         fallback_backend.register_count(),
         0,
-        "oversize fallback must never be submitted to BlueZ"
+        "malformed fallback must never be submitted to BlueZ"
     );
 
     let extended_backend = ScriptedBackend::new().with_register_repeat(accepted());
@@ -2719,17 +2858,18 @@ async fn local_oversize_legacy_payload_is_never_submitted() {
         Some(oversize_full),
     )
     .await
-    .expect("local extended rejection advances to the base fallback");
+    .expect("malformed full payload advances to the base fallback");
     assert_eq!(selected, AdvertisementCarrier::BaseFallback);
     let candidates = extended_backend.candidates();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
-    assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
     let text = logs.text().to_ascii_lowercase();
     assert!(
-        text.contains(FallbackReason::ExtendedRejected.as_str()),
-        "extended local rejection must record the extended_rejected reason: {text}"
+        text.contains(FallbackReason::InvalidPayload.as_str()),
+        "malformed full payload must record invalid_payload: {text}"
     );
+    assert!(!text.contains("oversize_rejected_locally"));
 }
 
 /// [SCN-019 | SCN-032 | SCN-034 | spec-ble-advertisement | FR-043 | FR-044 |
@@ -2768,8 +2908,8 @@ async fn exhausting_carrier_order_reports_final_carrier_and_class() {
             .map(|candidate| candidate.carrier)
             .collect::<Vec<_>>(),
         vec![
-            AdvertisementCarrier::Extended,
             AdvertisementCarrier::ScanResponse,
+            AdvertisementCarrier::Extended,
             AdvertisementCarrier::BaseFallback,
         ]
     );
@@ -2815,7 +2955,7 @@ async fn adapter_not_ready_does_not_advance_or_retry() {
     assert_eq!(
         exit,
         AdvertiserExit::AdapterNotReady {
-            carrier: AdvertisementCarrier::Extended,
+            carrier: AdvertisementCarrier::ScanResponse,
         }
     );
     assert_eq!(
@@ -2850,7 +2990,7 @@ async fn unknown_registration_error_advances_at_most_once() {
     assert_eq!(
         exit,
         AdvertiserExit::RegistrationFailed {
-            carrier: AdvertisementCarrier::ScanResponse,
+            carrier: AdvertisementCarrier::Extended,
             class: RejectionClass::Unknown,
         }
     );
@@ -2860,8 +3000,8 @@ async fn unknown_registration_error_advances_at_most_once() {
         "unknown rejection advances at most once"
     );
     let candidates = backend.candidates();
-    assert_eq!(candidates[0].carrier, AdvertisementCarrier::Extended);
-    assert_eq!(candidates[1].carrier, AdvertisementCarrier::ScanResponse);
+    assert_eq!(candidates[0].carrier, AdvertisementCarrier::ScanResponse);
+    assert_eq!(candidates[1].carrier, AdvertisementCarrier::Extended);
 }
 
 /// [SCN-035 | SCN-018 | spec-ble-advertisement | FR-044 | UR-013 | BR-009 |
@@ -2879,7 +3019,7 @@ async fn unknown_registration_error_advances_once_to_next_carrier() {
         .await
         .expect("unknown rejection advances once to an available carrier");
 
-    assert_eq!(selected, AdvertisementCarrier::ScanResponse);
+    assert_eq!(selected, AdvertisementCarrier::Extended);
     assert_eq!(backend.register_count(), 2);
 }
 
@@ -2986,8 +3126,8 @@ async fn capability_query_failure_uses_conservative_profile_and_fallback() {
     let candidates = backend.candidates();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
-    assert_eq!(candidates[0].manufacturer_data, base);
-    assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&candidates[0]), base);
+    assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
     assert!(candidates[0].scan_response_manufacturer_data.is_none());
     assert!(candidates[0].secondary_channel.is_none());
 
@@ -3039,13 +3179,22 @@ async fn register_account_state_uses_full_or_base_payload_by_buds_presence() {
     )
     .await
     .expect("full payload registration succeeds");
-    assert_eq!(carrier, AdvertisementCarrier::Extended);
+    assert_eq!(carrier, AdvertisementCarrier::ScanResponse);
     let full_candidates = full_backend.candidates();
     assert_eq!(full_candidates.len(), 1);
-    assert_eq!(full_candidates[0].carrier, AdvertisementCarrier::Extended);
-    assert_eq!(full_candidates[0].manufacturer_data.len(), FULL_PAYLOAD_LEN);
-    assert!(full_candidates[0].scan_response_manufacturer_data.is_none());
-    assert!(full_candidates[0].secondary_channel.is_some());
+    assert_eq!(
+        full_candidates[0].carrier,
+        AdvertisementCarrier::ScanResponse
+    );
+    assert!(full_candidates[0].manufacturer_data.is_none());
+    assert_eq!(
+        full_candidates[0]
+            .scan_response_manufacturer_data
+            .as_ref()
+            .map(Vec::len),
+        Some(FULL_PAYLOAD_LEN)
+    );
+    assert!(full_candidates[0].secondary_channel.is_none());
 
     let base_backend = ScriptedBackend::new().with_register_repeat(accepted());
     let carrier = register_account_state(
@@ -3062,9 +3211,9 @@ async fn register_account_state_uses_full_or_base_payload_by_buds_presence() {
     let base_candidates = base_backend.candidates();
     assert_eq!(base_candidates.len(), 1);
     assert_eq!(base_candidates[0].carrier, AdvertisementCarrier::LegacyBase);
-    assert_eq!(base_candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&base_candidates[0]).len(), BASE_PAYLOAD_LEN);
     assert!(
-        legacy_advertising_total_len(base_candidates[0].manufacturer_data.len())
+        legacy_advertising_total_len(primary_payload(&base_candidates[0]).len())
             <= LEGACY_ADV_MAX_LEN
     );
 }
@@ -3100,7 +3249,7 @@ async fn fallback_warning_redacts_credentials_and_payload_bytes() {
     assert_eq!(candidates.len(), 1);
     let candidate = &candidates[0];
     assert_eq!(candidate.carrier, AdvertisementCarrier::BaseFallback);
-    assert_eq!(candidate.manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(candidate).len(), BASE_PAYLOAD_LEN);
     assert!(candidate.scan_response_manufacturer_data.is_none());
 
     let text = logs.text();
@@ -3126,7 +3275,7 @@ async fn fallback_warning_redacts_credentials_and_payload_bytes() {
         "fallback warning must name payload and budget bytes: {text}"
     );
     assert_logs_do_not_leak(&text, SECRET_KEY, "account key");
-    assert_logs_do_not_leak(&text, &candidate.manufacturer_data, "base payload");
+    assert_logs_do_not_leak(&text, primary_payload(candidate), "base payload");
     assert_logs_do_not_leak(&text, SECRET_KEY, "key material");
 }
 
@@ -3190,8 +3339,8 @@ async fn parser_results_are_carrier_independent() {
     let audio = AudioState::Streaming;
     let bt = [0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a];
     let buds = BudsAdRecord {
-        adv_id: 0x4321,
-        flags: 0x03,
+        adv_id: 0xB601,
+        flags: 0x6C,
     };
     let full = ble::build_mcf_advertisement_with_account(
         DEVICE_KIND_BUDS,
@@ -3203,34 +3352,47 @@ async fn parser_results_are_carrier_independent() {
     );
     let base =
         ble::build_mcf_base_advertisement_with_account(DEVICE_KIND_BUDS, audio, &keys, bt, 0x0080);
+    assert_eq!(full.len(), 26);
+    assert_eq!(full[15], 10);
+    assert_eq!(base.len(), 22);
+    assert_eq!(base[15], 6);
     let expected =
         ble::parse_mcf_manufacturer_data(&full, &keys).expect("direct full payload parses");
 
     let extended_backend = ScriptedBackend::new().with_register_repeat(accepted());
     let selected = register_candidates(
         &extended_backend,
-        &extended_and_scan_profile(),
+        &extended_only_profile(),
         base.clone(),
         Some(full.clone()),
     )
     .await
     .expect("extended carrier registers");
     assert_eq!(selected, AdvertisementCarrier::Extended);
-    let extended_payload = extended_backend.candidates()[0].manufacturer_data.clone();
+    let extended_payload = primary_payload(&extended_backend.candidates()[0]).to_vec();
     let parsed_extended = ble::parse_mcf_manufacturer_data(&extended_payload, &keys)
         .expect("extended payload parses");
     assert_parsed_mcf_equal(&parsed_extended, &expected);
 
     let scan_backend = ScriptedBackend::new().with_register_repeat(accepted());
-    let selected = register_candidates(&scan_backend, &scan_only_profile(), base, Some(full))
-        .await
-        .expect("scan response carrier registers");
+    let selected = register_candidates(
+        &scan_backend,
+        &scan_only_profile(),
+        base,
+        Some(full.clone()),
+    )
+    .await
+    .expect("scan response carrier registers");
     assert_eq!(selected, AdvertisementCarrier::ScanResponse);
-    let scan_payload = scan_backend.candidates()[0]
+    let candidates = scan_backend.candidates();
+    let candidate = &candidates[0];
+    assert!(candidate.manufacturer_data.is_none());
+    let scan_payload = candidate
         .scan_response_manufacturer_data
-        .clone()
-        .expect("scan response carries full payload");
-    let parsed_scan = ble::parse_mcf_manufacturer_data(&scan_payload, &keys)
+        .as_deref()
+        .expect("scan response carries the complete full envelope");
+    assert_eq!(scan_payload, full);
+    let parsed_scan = ble::parse_mcf_manufacturer_data(scan_payload, &keys)
         .expect("scan response payload parses");
     assert_parsed_mcf_equal(&parsed_scan, &expected);
 }
@@ -3263,6 +3425,18 @@ fn advertiser_supervisor_waits_for_power_and_restarts_once() {
         }),
         SupervisorAction::None,
         "non-adapter-not-ready exit does not wait for power"
+    );
+    assert!(!fresh.is_waiting_for_power_on());
+    assert_eq!(
+        fresh.on_advertiser_exit(AdvertiserExit::CandidateBuildFailed {
+            carrier: AdvertisementCarrier::BaseFallback,
+            class: RejectionClass::InvalidPayload,
+        }),
+        SupervisorAction::None
+    );
+    assert!(
+        !fresh.is_waiting_for_power_on(),
+        "candidate-build failure does not wait for power"
     );
     assert_eq!(
         fresh.on_advertiser_exit(AdvertiserExit::StartupFailed {
@@ -3407,6 +3581,14 @@ fn display_and_string_contracts_cover_error_and_reason_types() {
         "registration failed on carrier base_fallback (payload_size_rejected)"
     );
     assert_eq!(
+        AdvertiserExit::CandidateBuildFailed {
+            carrier: AdvertisementCarrier::BaseFallback,
+            class: RejectionClass::InvalidPayload,
+        }
+        .to_string(),
+        "candidate build failed on carrier base_fallback (invalid_payload)"
+    );
+    assert_eq!(
         AdvertiserExit::StartupFailed {
             reason: "bluetooth_address_unavailable",
         }
@@ -3465,29 +3647,39 @@ async fn extended_capability_rejection_falls_back_with_extended_reason() {
 
 /// [SCN-014 | SCN-027 | SCN-030 | SCN-031 | spec-ble-advertisement | FR-043 |
 /// FR-044 | UR-013 | BR-009 | BT-005 | BT-010 | TC-004 | TC-009]
-/// The advertiser loop re-registers on a Buds update, ignores an unchanged
-/// audio update, logs unregister failures, and exits cleanly when the update
-/// channel closes.
+/// The advertiser loop registers only while this host owns the Buds, updates
+/// on changed audio/Buds state, ignores unchanged updates, logs unregister
+/// failures, and exits cleanly when the update channel closes.
 #[tokio::test]
 async fn advertiser_loop_handles_updates_unregister_errors_and_shutdown() {
     let logs = CapturedLogs::new();
     let _guard = capture_guard(&logs);
     let backend = ScriptedBackend::new()
-        .with_query_ok(confirmed_capabilities(31, 29, &[]))
+        .with_query_ok(confirmed_capabilities(31, 7, &[]))
         .with_unregister_error(RegistrationError::named("org.bluez.Error.Failed"));
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let mut keys = BleKeyDerivation::new(SECRET_KEY.to_vec());
     let bt_address = [0x02, 0x21, 0x22, 0x23, 0x24, 0x25];
-
-    tx.send(AdvUpdate::Buds(Some(BudsAdRecord {
+    let buds = BudsAdRecord {
         adv_id: 0x1234,
         flags: 0x01,
-    })))
-    .await
-    .expect("send Buds update");
+    };
+
+    tx.send(AdvUpdate::Buds(Some(buds)))
+        .await
+        .expect("send initial Buds ownership");
     tx.send(AdvUpdate::Audio(AudioState::Idle))
         .await
         .expect("send unchanged audio update");
+    tx.send(AdvUpdate::Audio(AudioState::Streaming))
+        .await
+        .expect("send changed audio update");
+    tx.send(AdvUpdate::Buds(None))
+        .await
+        .expect("send Buds loss");
+    tx.send(AdvUpdate::Buds(Some(buds)))
+        .await
+        .expect("send Buds ownership again");
     drop(tx);
 
     let result = tokio::time::timeout(
@@ -3499,23 +3691,26 @@ async fn advertiser_loop_handles_updates_unregister_errors_and_shutdown() {
     assert_eq!(result, Ok(()));
     assert_eq!(
         backend.events(),
-        vec!["query", "register", "unregister", "register"],
-        "initial registration and Buds update re-registration only; unchanged audio update must not re-register"
+        vec![
+            "query",
+            "register",
+            "unregister",
+            "register",
+            "unregister",
+            "register"
+        ],
+        "registration follows Buds ownership and changed audio only"
     );
-    assert_eq!(
-        backend.register_count(),
-        2,
-        "initial plus Buds update registration must occur exactly once each"
-    );
-    assert_eq!(
-        backend.unregister_count(),
-        1,
-        "only the Buds update path unregisters"
-    );
+    assert_eq!(backend.register_count(), 3);
+    assert_eq!(backend.unregister_count(), 2);
     let text = logs.text().to_ascii_lowercase();
     assert!(
         text.contains("unregister before update failed"),
         "unregister error must be logged with subscriber enabled: {text}"
+    );
+    assert!(
+        text.contains("unregister when losing the buds failed"),
+        "Buds-loss unregister error must be logged: {text}"
     );
 }
 
@@ -3528,10 +3723,16 @@ async fn advertiser_loop_rotation_timer_refreshes_registration() {
     let logs = CapturedLogs::new();
     let _guard = capture_guard(&logs);
     let backend = ScriptedBackend::new()
-        .with_query_ok(confirmed_capabilities(31, 29, &[]))
+        .with_query_ok(confirmed_capabilities(31, 7, &[]))
         .with_unregister_error(RegistrationError::named("org.bluez.Error.Failed"));
     let backend_for_loop = backend.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    tx.send(AdvUpdate::Buds(Some(BudsAdRecord {
+        adv_id: 0x1234,
+        flags: 0x6C,
+    })))
+    .await
+    .expect("send initial Buds ownership");
     let mut keys = BleKeyDerivation::new(SECRET_KEY.to_vec());
     let bt_address = [0x02, 0x31, 0x32, 0x33, 0x34, 0x35];
 
@@ -3603,7 +3804,7 @@ async fn advertiser_task_startup_failure_child() {
     if std::env::var("SEUIL_TEST_BLE_CHILD").as_deref() != Ok("advertiser-startup-failure") {
         return;
     }
-    let backend = ScriptedBackend::new().with_query_ok(confirmed_capabilities(31, 29, &[]));
+    let backend = ScriptedBackend::new().with_query_ok(confirmed_capabilities(31, 7, &[]));
     let keys = BleKeyDerivation::new(SECRET_KEY.to_vec());
     let (_tx, rx) = tokio::sync::mpsc::channel(1);
     let result = advertiser_task(backend.clone(), keys, rx).await;
@@ -3633,10 +3834,7 @@ fn bluez_backend_adapter_path_and_error_paths_are_hermetic() {
         ("SEUIL_TEST_BLE_CHILD", OsStr::new("bluez-hermetic")),
         ("DBUS_SYSTEM_BUS_ADDRESS", OsStr::new(bus.address.as_str())),
         ("PATH", isolated_path.path().as_os_str()),
-        (
-            "SEUIL_TEST_DISABLE_KNOWN_BLUETOOTHD_PATHS",
-            OsStr::new("1"),
-        ),
+        ("SEUIL_TEST_DISABLE_KNOWN_BLUETOOTHD_PATHS", OsStr::new("1")),
     ];
     run_ble_child("bluez_backend_hermetic_child", &child_envs);
 }
@@ -3673,7 +3871,7 @@ async fn bluez_backend_hermetic_child() {
 
     let legacy = AdvertisementCandidate {
         carrier: AdvertisementCarrier::LegacyBase,
-        manufacturer_data: base_payload(),
+        manufacturer_data: Some(base_payload()),
         scan_response_manufacturer_data: None,
         secondary_channel: None,
     };
@@ -3686,7 +3884,7 @@ async fn bluez_backend_hermetic_child() {
 
     let extended = AdvertisementCandidate {
         carrier: AdvertisementCarrier::Extended,
-        manufacturer_data: full_payload(),
+        manufacturer_data: Some(full_payload()),
         scan_response_manufacturer_data: None,
         secondary_channel: Some("2M".to_string()),
     };
@@ -3698,7 +3896,7 @@ async fn bluez_backend_hermetic_child() {
 
     let missing_channel = AdvertisementCandidate {
         carrier: AdvertisementCarrier::Extended,
-        manufacturer_data: full_payload(),
+        manufacturer_data: Some(full_payload()),
         scan_response_manufacturer_data: None,
         secondary_channel: None,
     };
@@ -3710,10 +3908,84 @@ async fn bluez_backend_hermetic_child() {
 
     let scan = AdvertisementCandidate {
         carrier: AdvertisementCarrier::ScanResponse,
-        manufacturer_data: base_payload(),
+        manufacturer_data: None,
         scan_response_manufacturer_data: Some(full_payload()),
         secondary_channel: None,
     };
+    assert!(scan.validate(31).is_ok(), "valid scan-response fields pass");
+    let scan_with_channel = AdvertisementCandidate {
+        secondary_channel: Some("2M".to_owned()),
+        ..scan.clone()
+    };
+    assert!(matches!(
+        scan_with_channel.validate(31),
+        Err(CandidateBuildError::Malformed(_))
+    ));
+    for payload in [
+        None,
+        Some(Vec::new()),
+        Some(vec![0xAA; FULL_PAYLOAD_LEN - 1]),
+    ] {
+        let malformed = AdvertisementCandidate {
+            scan_response_manufacturer_data: payload,
+            ..scan.clone()
+        };
+        assert!(matches!(
+            malformed.validate(31),
+            Err(CandidateBuildError::Malformed(_))
+        ));
+    }
+
+    let extended_without_channel = AdvertisementCandidate {
+        carrier: AdvertisementCarrier::Extended,
+        manufacturer_data: Some(full_payload()),
+        scan_response_manufacturer_data: None,
+        secondary_channel: None,
+    };
+    assert!(matches!(
+        extended_without_channel.validate(33),
+        Err(CandidateBuildError::Malformed(_))
+    ));
+    let extended_empty_channel = AdvertisementCandidate {
+        secondary_channel: Some(String::new()),
+        ..extended_without_channel.clone()
+    };
+    assert!(matches!(
+        extended_empty_channel.validate(33),
+        Err(CandidateBuildError::Malformed(_))
+    ));
+
+    for carrier in [
+        AdvertisementCarrier::LegacyBase,
+        AdvertisementCarrier::BaseFallback,
+    ] {
+        let base = AdvertisementCandidate {
+            carrier,
+            manufacturer_data: Some(base_payload()),
+            scan_response_manufacturer_data: None,
+            secondary_channel: Some("2M".to_owned()),
+        };
+        assert!(matches!(
+            base.validate(31),
+            Err(CandidateBuildError::Malformed(_))
+        ));
+    }
+    let malformed_scan = AdvertisementCandidate {
+        scan_response_manufacturer_data: Some(vec![0xAA; 25]),
+        ..scan.clone()
+    };
+    assert!(matches!(
+        malformed_scan.validate(31),
+        Err(CandidateBuildError::Malformed(_))
+    ));
+    assert!(
+        validate_scan_response_manufacturer_payload(AdvertisementCarrier::ScanResponse, 28)
+            .is_err()
+    );
+    assert!(matches!(
+        malformed_scan.validate(31),
+        Err(CandidateBuildError::Malformed(_))
+    ));
     let scan_error = backend
         .register(&scan)
         .await
@@ -3722,7 +3994,7 @@ async fn bluez_backend_hermetic_child() {
 
     let missing_scan = AdvertisementCandidate {
         carrier: AdvertisementCarrier::ScanResponse,
-        manufacturer_data: base_payload(),
+        manufacturer_data: None,
         scan_response_manufacturer_data: None,
         secondary_channel: None,
     };
@@ -3794,16 +4066,10 @@ fn bluez_backend_capability_query_optional_property_wiring_uses_private_manager(
     let bus = PrivateBus::start();
     let isolated_path = PrivateConfigDir::new("bluez-manager-path").expect("empty PATH dir");
     let child_envs = [
-        (
-            "SEUIL_TEST_BLE_CHILD",
-            OsStr::new("bluez-manager-fixture"),
-        ),
+        ("SEUIL_TEST_BLE_CHILD", OsStr::new("bluez-manager-fixture")),
         ("DBUS_SYSTEM_BUS_ADDRESS", OsStr::new(bus.address.as_str())),
         ("PATH", isolated_path.path().as_os_str()),
-        (
-            "SEUIL_TEST_DISABLE_KNOWN_BLUETOOTHD_PATHS",
-            OsStr::new("1"),
-        ),
+        ("SEUIL_TEST_DISABLE_KNOWN_BLUETOOTHD_PATHS", OsStr::new("1")),
     ];
     run_ble_child("bluez_backend_capability_query_wiring_child", &child_envs);
 }
@@ -3969,12 +4235,16 @@ async fn bluez_backend_capability_query_wiring_child() {
     let error_cases: Vec<ScriptedErrorCase<'_>> = vec![
         (
             DBUS_INVALID_ARGS,
-            Err(zbus::fdo::Error::InvalidArgs("present-key InvalidArgs".to_string())),
+            Err(zbus::fdo::Error::InvalidArgs(
+                "present-key InvalidArgs".to_string(),
+            )),
             Ok(get_all_map(&[SUPPORTED_SECONDARY_CHANNELS_KEY])),
         ),
         (
             DBUS_UNKNOWN_PROPERTY,
-            Err(zbus::fdo::Error::UnknownProperty("present-key UnknownProperty".to_string())),
+            Err(zbus::fdo::Error::UnknownProperty(
+                "present-key UnknownProperty".to_string(),
+            )),
             Ok(get_all_map(&[SUPPORTED_SECONDARY_CHANNELS_KEY])),
         ),
         (
@@ -4002,7 +4272,11 @@ async fn bluez_backend_capability_query_wiring_child() {
             !profile.query_succeeded,
             "error {expected_error} must fail the query"
         );
-        assert_eq!(profile, CapabilityProfile::conservative(), "{expected_error}");
+        assert_eq!(
+            profile,
+            CapabilityProfile::conservative(),
+            "{expected_error}"
+        );
 
         let register_backend = ScriptedBackend::new().with_register_repeat(accepted());
         let base = base_payload();
@@ -4014,15 +4288,16 @@ async fn bluez_backend_capability_query_wiring_child() {
         )
         .await
         .unwrap_or_else(|error| panic!("{expected_error} must fall back: {error:?}"));
-        assert_eq!(selected, AdvertisementCarrier::BaseFallback, "{expected_error}");
-        let candidates = register_backend.candidates();
-        assert_eq!(candidates.len(), 1, "{expected_error}");
         assert_eq!(
-            candidates[0].manufacturer_data, base,
+            selected,
+            AdvertisementCarrier::BaseFallback,
             "{expected_error}"
         );
+        let candidates = register_backend.candidates();
+        assert_eq!(candidates.len(), 1, "{expected_error}");
+        assert_eq!(primary_payload(&candidates[0]), base, "{expected_error}");
         assert_eq!(
-            candidates[0].manufacturer_data.len(),
+            primary_payload(&candidates[0]).len(),
             BASE_PAYLOAD_LEN,
             "{expected_error}"
         );
@@ -4234,10 +4509,7 @@ async fn optional_property_missing_logs_redacted_notice_and_scan_response_still_
     assert!(profile.query_succeeded);
     assert!(profile.capabilities.optional_property_missing);
     assert_eq!(
-        profile
-            .capabilities
-            .optional_property_error_name
-            .as_deref(),
+        profile.capabilities.optional_property_error_name.as_deref(),
         Some(DBUS_UNKNOWN_PROPERTY)
     );
     assert_eq!(
@@ -4307,6 +4579,7 @@ async fn optional_property_missing_logs_redacted_notice_and_scan_response_still_
         candidates[0].scan_response_manufacturer_data,
         Some(full_payload())
     );
+    assert!(candidates[0].manufacturer_data.is_none());
 }
 
 /// [SCN-031 | SCN-053 | SCN-054 | spec-ble-advertisement | FR-042 | FR-043 |
@@ -4319,7 +4592,11 @@ async fn optional_property_success_logs_get_all_key_presence_for_omitted_and_pre
     let read_value = owned(Value::from(vec!["2M".to_string()]));
     for (label, get_all, expected_key_present) in [
         ("omitted", get_all_map(&["OtherProperty"]), false),
-        ("present", get_all_map(&[SUPPORTED_SECONDARY_CHANNELS_KEY]), true),
+        (
+            "present",
+            get_all_map(&[SUPPORTED_SECONDARY_CHANNELS_KEY]),
+            true,
+        ),
     ] {
         let logs = CapturedLogs::new();
         let _guard = capture_guard(&logs);
@@ -4410,10 +4687,10 @@ async fn required_capability_failure_selects_base_fallback_with_warning() {
         let candidates = register_backend.candidates();
         assert_eq!(candidates.len(), 1, "{error_name}");
         assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
-        assert_eq!(candidates[0].manufacturer_data, base);
-        assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+        assert_eq!(primary_payload(&candidates[0]), base);
+        assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
         assert_eq!(
-            legacy_advertising_total_len(candidates[0].manufacturer_data.len()),
+            legacy_advertising_total_len(primary_payload(&candidates[0]).len()),
             29
         );
         assert!(candidates[0].scan_response_manufacturer_data.is_none());
@@ -4647,7 +4924,7 @@ async fn carrier_scoped_missing_input_confirms_only_affected_carrier() {
     // MaxScnRspLen below 30: scan response unconfirmed, extended confirmed.
     let extended_only = CapabilityProfile::from_capabilities(capabilities_with_runtime(
         60,
-        29,
+        7,
         &["2M"],
         Some("5.88"),
         true,
@@ -4690,7 +4967,7 @@ async fn carrier_scoped_missing_input_confirms_only_affected_carrier() {
 /// base fallback only when no confirmed carrier can carry the full payload.
 #[tokio::test]
 async fn extended_max_adv_len_boundaries_advance_in_carrier_order() {
-    let exact_33 = CapabilityProfile::from_capabilities(confirmed_capabilities(33, 29, &["2M"]));
+    let exact_33 = CapabilityProfile::from_capabilities(confirmed_capabilities(33, 7, &["2M"]));
     assert!(exact_33.extended_advertising_available);
     assert!(!exact_33.scan_response_available);
     let backend = ScriptedBackend::new().with_register_repeat(accepted());
@@ -4700,7 +4977,7 @@ async fn extended_max_adv_len_boundaries_advance_in_carrier_order() {
     assert_eq!(selected, AdvertisementCarrier::Extended);
     let candidate = &backend.candidates()[0];
     assert_eq!(candidate.carrier, AdvertisementCarrier::Extended);
-    assert_eq!(candidate.manufacturer_data, full_payload());
+    assert_eq!(primary_payload(candidate), full_payload());
     assert_eq!(candidate.secondary_channel.as_deref(), Some("2M"));
 
     let too_small_with_scan =
@@ -4724,7 +5001,7 @@ async fn extended_max_adv_len_boundaries_advance_in_carrier_order() {
     );
 
     let too_small_without_scan =
-        CapabilityProfile::from_capabilities(confirmed_capabilities(32, 29, &["2M"]));
+        CapabilityProfile::from_capabilities(confirmed_capabilities(32, 7, &["2M"]));
     assert!(!too_small_without_scan.extended_advertising_available);
     assert!(!too_small_without_scan.scan_response_available);
     assert!(too_small_without_scan.secondary_channel_confirmed);
@@ -4745,10 +5022,10 @@ async fn extended_max_adv_len_boundaries_advance_in_carrier_order() {
     let candidates = backend.candidates();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
-    assert_eq!(candidates[0].manufacturer_data, base);
-    assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&candidates[0]), base);
+    assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
     assert_eq!(
-        legacy_advertising_total_len(candidates[0].manufacturer_data.len()),
+        legacy_advertising_total_len(primary_payload(&candidates[0]).len()),
         29
     );
     assert!(!candidates[0].has_experimental_properties());
@@ -4789,8 +5066,8 @@ async fn experimental_mode_off_selects_base_fallback() {
     assert_eq!(candidates.len(), 1, "no experimental carrier is attempted");
     assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
     assert!(!candidates[0].has_experimental_properties());
-    assert_eq!(candidates[0].manufacturer_data, base);
-    assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&candidates[0]), base);
+    assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
     assert!(candidates[0].validate(31).is_ok());
 
     let lower = logs.text().to_ascii_lowercase();
@@ -4833,8 +5110,8 @@ async fn unconfirmed_scan_response_falls_back_to_base_payload() {
             },
         ),
         (
-            "max_scn_rsp_len_below_30",
-            capabilities_with_runtime(31, 29, &["2M"], Some("5.88"), true),
+            "max_scn_rsp_len_below_8",
+            capabilities_with_runtime(31, 7, &["2M"], Some("5.88"), true),
         ),
     ];
 
@@ -4858,9 +5135,9 @@ async fn unconfirmed_scan_response_falls_back_to_base_payload() {
             AdvertisementCarrier::BaseFallback,
             "{label}"
         );
-        assert_eq!(candidates[0].manufacturer_data, base, "{label}");
+        assert_eq!(primary_payload(&candidates[0]), base, "{label}");
         assert_eq!(
-            candidates[0].manufacturer_data.len(),
+            primary_payload(&candidates[0]).len(),
             BASE_PAYLOAD_LEN,
             "{label}"
         );
@@ -4920,10 +5197,7 @@ async fn bluez_5_88_qca9377_profile_keeps_valid_base_advertisement() {
     assert!(profile.query_succeeded);
     assert!(profile.capabilities.optional_property_missing);
     assert_eq!(
-        profile
-            .capabilities
-            .optional_property_error_name
-            .as_deref(),
+        profile.capabilities.optional_property_error_name.as_deref(),
         Some(DBUS_UNKNOWN_PROPERTY)
     );
     assert_eq!(
@@ -4968,10 +5242,10 @@ async fn bluez_5_88_qca9377_profile_keeps_valid_base_advertisement() {
     assert_eq!(candidates.len(), 1);
     let candidate = &candidates[0];
     assert_eq!(candidate.carrier, AdvertisementCarrier::BaseFallback);
-    assert_eq!(candidate.manufacturer_data, base);
-    assert_eq!(candidate.manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(candidate), base);
+    assert_eq!(primary_payload(candidate).len(), BASE_PAYLOAD_LEN);
     assert_eq!(
-        legacy_advertising_total_len(candidate.manufacturer_data.len()),
+        legacy_advertising_total_len(primary_payload(candidate).len()),
         29
     );
     assert!(candidate.validate(31).is_ok());
@@ -5130,7 +5404,8 @@ async fn issue_23_bluetoothd_version_probe_orders_candidates_and_skips_failures(
         },
     ];
     let started = Instant::now();
-    let failed = probe_bluetoothd_version_from_candidates(&all_bad, Duration::from_millis(150)).await;
+    let failed =
+        probe_bluetoothd_version_from_candidates(&all_bad, Duration::from_millis(150)).await;
     assert!(failed.version.is_none());
     assert!(failed.candidate_path.is_none());
     assert!(failed.candidate_stage.is_none());
@@ -5219,12 +5494,11 @@ async fn issue_23_numeric_version_threshold_and_pid_failure_select_expected_carr
         );
 
         let backend = ScriptedBackend::new().with_register_repeat(accepted());
-        let selected =
-            register_candidates(&backend, &profile, base.clone(), Some(full.clone()))
-                .await
-                .unwrap_or_else(|error| panic!("{version} registration failed: {error:?}"));
+        let selected = register_candidates(&backend, &profile, base.clone(), Some(full.clone()))
+            .await
+            .unwrap_or_else(|error| panic!("{version} registration failed: {error:?}"));
         let expected_carrier = if expected_confirmed {
-            AdvertisementCarrier::Extended
+            AdvertisementCarrier::ScanResponse
         } else {
             AdvertisementCarrier::BaseFallback
         };
@@ -5232,13 +5506,19 @@ async fn issue_23_numeric_version_threshold_and_pid_failure_select_expected_carr
         let candidates = backend.candidates();
         assert_eq!(candidates.len(), 1, "{version}");
         if expected_confirmed {
-            assert_eq!(candidates[0].carrier, AdvertisementCarrier::Extended);
-            assert_eq!(candidates[0].secondary_channel.as_deref(), Some("2M"));
-            assert_eq!(candidates[0].manufacturer_data.len(), FULL_PAYLOAD_LEN);
+            assert_eq!(candidates[0].carrier, AdvertisementCarrier::ScanResponse);
+            assert!(candidates[0].manufacturer_data.is_none());
+            assert_eq!(
+                candidates[0]
+                    .scan_response_manufacturer_data
+                    .as_deref()
+                    .map(<[u8]>::len),
+                Some(FULL_PAYLOAD_LEN)
+            );
         } else {
             assert_eq!(candidates[0].carrier, AdvertisementCarrier::BaseFallback);
-            assert_eq!(candidates[0].manufacturer_data, base);
-            assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+            assert_eq!(primary_payload(&candidates[0]), base);
+            assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
             assert!(candidates[0].validate(31).is_ok());
         }
     }
@@ -5268,8 +5548,8 @@ async fn issue_23_numeric_version_threshold_and_pid_failure_select_expected_carr
     assert_eq!(selected, AdvertisementCarrier::BaseFallback);
     let candidates = backend.candidates();
     assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].manufacturer_data, base);
-    assert_eq!(candidates[0].manufacturer_data.len(), BASE_PAYLOAD_LEN);
+    assert_eq!(primary_payload(&candidates[0]), base);
+    assert_eq!(primary_payload(&candidates[0]).len(), BASE_PAYLOAD_LEN);
     assert!(candidates[0].validate(31).is_ok());
 }
 

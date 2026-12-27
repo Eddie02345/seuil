@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
@@ -47,7 +47,7 @@ pub const MANUFACTURER_AD_HEADER_LEN: usize = 4;
 pub const BASE_PAYLOAD_LEN: usize = 22;
 /// Length of the 26-byte full Samsung MCF payload including the type-3 record.
 pub const FULL_PAYLOAD_LEN: usize = 26;
-/// Minimum scan response entry length for the full 26-byte payload.
+/// Scan response AD entry for the complete full envelope.
 pub const SCAN_RESPONSE_FULL_ENTRY_LEN: usize = MANUFACTURER_AD_HEADER_LEN + FULL_PAYLOAD_LEN;
 
 /// BlueZ error names classified by the retry-scope contract. [FR-044]
@@ -617,6 +617,31 @@ pub struct BudgetRejection {
     pub limit_bytes: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MalformedPayload {
+    pub carrier: AdvertisementCarrier,
+    pub actual_bytes: usize,
+    pub expected_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateBuildError {
+    Malformed(MalformedPayload),
+    Budget(BudgetRejection),
+}
+
+fn malformed_payload(
+    carrier: AdvertisementCarrier,
+    actual_bytes: usize,
+    expected_bytes: usize,
+) -> CandidateBuildError {
+    CandidateBuildError::Malformed(MalformedPayload {
+        carrier,
+        actual_bytes,
+        expected_bytes,
+    })
+}
+
 impl fmt::Display for BudgetRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -749,6 +774,7 @@ pub enum FallbackReason {
     ScanResponseSupportUnconfirmed,
     ScanResponseRejected,
     ExtendedRejected,
+    InvalidPayload,
 }
 
 impl FallbackReason {
@@ -761,6 +787,7 @@ impl FallbackReason {
             }
             Self::ScanResponseRejected => "scan_response_rejected",
             Self::ExtendedRejected => "extended_rejected",
+            Self::InvalidPayload => "invalid_payload",
         }
     }
 }
@@ -771,11 +798,12 @@ impl fmt::Display for FallbackReason {
     }
 }
 
-/// Outcome class for a D-Bus registration result. [FR-044]
+/// Outcome class for registration and local candidate-build results. [FR-044]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectionClass {
     TransientCollision,
     PayloadSizeRejected,
+    InvalidPayload,
     CapabilityRejected,
     AdapterNotReady,
     Unknown,
@@ -786,6 +814,7 @@ impl RejectionClass {
         match self {
             Self::TransientCollision => "transient_collision",
             Self::PayloadSizeRejected => "payload_size_rejected",
+            Self::InvalidPayload => "invalid_payload",
             Self::CapabilityRejected => "capability_rejected",
             Self::AdapterNotReady => "adapter_not_ready",
             Self::Unknown => "unknown",
@@ -829,8 +858,8 @@ pub fn classify_registration_error(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdvertisementCandidate {
     pub carrier: AdvertisementCarrier,
-    /// Advertising-data manufacturer payload (legacy base or extended full).
-    pub manufacturer_data: Vec<u8>,
+    /// Advertising-data manufacturer payload, absent when carried by scan response.
+    pub manufacturer_data: Option<Vec<u8>>,
     /// Scan-response manufacturer payload when the carrier is scan response.
     pub scan_response_manufacturer_data: Option<Vec<u8>>,
     /// Secondary channel when the carrier is extended advertising.
@@ -844,26 +873,69 @@ impl AdvertisementCandidate {
     }
 
     /// Validate the candidate against the byte budgets before submission.
-    pub fn validate(&self, max_adv_len: u8) -> Result<(), BudgetRejection> {
+    pub fn validate(&self, max_adv_len: u8) -> Result<(), CandidateBuildError> {
         match self.carrier {
-            AdvertisementCarrier::Extended => validate_extended_manufacturer_payload(
-                self.carrier,
-                self.manufacturer_data.len(),
-                max_adv_len,
-            )
-            .map(|_| ()),
+            AdvertisementCarrier::Extended => {
+                let payload = self
+                    .manufacturer_data
+                    .as_ref()
+                    .ok_or_else(|| malformed_payload(self.carrier, 0, FULL_PAYLOAD_LEN))?;
+                if payload.len() != FULL_PAYLOAD_LEN
+                    || self.scan_response_manufacturer_data.is_some()
+                    || self.secondary_channel.as_deref().is_none_or(str::is_empty)
+                {
+                    return Err(malformed_payload(
+                        self.carrier,
+                        payload.len(),
+                        FULL_PAYLOAD_LEN,
+                    ));
+                }
+                validate_extended_manufacturer_payload(self.carrier, payload.len(), max_adv_len)
+                    .map(|_| ())
+                    .map_err(CandidateBuildError::Budget)
+            }
             AdvertisementCarrier::ScanResponse => {
-                validate_legacy_manufacturer_payload(self.carrier, self.manufacturer_data.len())?;
-                let scan_payload = self
+                if self.manufacturer_data.is_some() || self.secondary_channel.is_some() {
+                    return Err(malformed_payload(
+                        self.carrier,
+                        self.manufacturer_data.as_ref().map_or(0, Vec::len),
+                        FULL_PAYLOAD_LEN,
+                    ));
+                }
+                let payload = self
                     .scan_response_manufacturer_data
                     .as_ref()
-                    .map(Vec::len)
-                    .unwrap_or(0);
-                validate_scan_response_manufacturer_payload(self.carrier, scan_payload).map(|_| ())
+                    .ok_or_else(|| malformed_payload(self.carrier, 0, FULL_PAYLOAD_LEN))?;
+                if payload.is_empty() || payload.len() != FULL_PAYLOAD_LEN {
+                    return Err(malformed_payload(
+                        self.carrier,
+                        payload.len(),
+                        FULL_PAYLOAD_LEN,
+                    ));
+                }
+                validate_scan_response_manufacturer_payload(self.carrier, payload.len())
+                    .map(|_| ())
+                    .map_err(CandidateBuildError::Budget)
             }
             AdvertisementCarrier::LegacyBase | AdvertisementCarrier::BaseFallback => {
-                validate_legacy_manufacturer_payload(self.carrier, self.manufacturer_data.len())
+                let payload = self
+                    .manufacturer_data
+                    .as_ref()
+                    .ok_or_else(|| malformed_payload(self.carrier, 0, BASE_PAYLOAD_LEN))?;
+                if payload.is_empty()
+                    || payload.len() != BASE_PAYLOAD_LEN
+                    || self.scan_response_manufacturer_data.is_some()
+                    || self.secondary_channel.is_some()
+                {
+                    return Err(malformed_payload(
+                        self.carrier,
+                        payload.len(),
+                        BASE_PAYLOAD_LEN,
+                    ));
+                }
+                validate_legacy_manufacturer_payload(self.carrier, payload.len())
                     .map(|_| ())
+                    .map_err(CandidateBuildError::Budget)
             }
         }
     }
@@ -946,6 +1018,11 @@ pub enum AdvertiserExit {
         carrier: AdvertisementCarrier,
         class: RejectionClass,
     },
+    /// A locally built carrier candidate was invalid and no fallback remained.
+    CandidateBuildFailed {
+        carrier: AdvertisementCarrier,
+        class: RejectionClass,
+    },
     /// The task could not start, for example the account hint was unavailable.
     StartupFailed { reason: &'static str },
 }
@@ -958,6 +1035,9 @@ impl fmt::Display for AdvertiserExit {
             }
             Self::RegistrationFailed { carrier, class } => {
                 write!(f, "registration failed on carrier {carrier} ({class})")
+            }
+            Self::CandidateBuildFailed { carrier, class } => {
+                write!(f, "candidate build failed on carrier {carrier} ({class})")
             }
             Self::StartupFailed { reason } => write!(f, "advertiser startup failed: {reason}"),
         }
@@ -1007,9 +1087,9 @@ impl AdvertiserSupervisor {
                 self.waiting_for_power_on = true;
                 SupervisorAction::WaitForPowerOn
             }
-            AdvertiserExit::RegistrationFailed { .. } | AdvertiserExit::StartupFailed { .. } => {
-                SupervisorAction::None
-            }
+            AdvertiserExit::RegistrationFailed { .. }
+            | AdvertiserExit::CandidateBuildFailed { .. }
+            | AdvertiserExit::StartupFailed { .. } => SupervisorAction::None,
         }
     }
 
@@ -1032,11 +1112,14 @@ pub fn carrier_order(
         return vec![AdvertisementCarrier::LegacyBase];
     }
     let mut order = Vec::new();
-    if profile.extended_advertising_available {
-        order.push(AdvertisementCarrier::Extended);
-    }
+    // Prefer scan response: Samsung MCFDS receivers are verified to consume
+    // the complete MCF envelope there, while extended advertising is not
+    // proven to reach legacy scanning stacks.
     if profile.scan_response_available {
         order.push(AdvertisementCarrier::ScanResponse);
+    }
+    if profile.extended_advertising_available {
+        order.push(AdvertisementCarrier::Extended);
     }
     order.push(AdvertisementCarrier::BaseFallback);
     order
@@ -1056,6 +1139,9 @@ fn fallback_reason(
     profile: &CapabilityProfile,
     previous_rejection: Option<(AdvertisementCarrier, RejectionClass)>,
 ) -> FallbackReason {
+    if previous_rejection.is_some_and(|(_, class)| class == RejectionClass::InvalidPayload) {
+        return FallbackReason::InvalidPayload;
+    }
     match previous_rejection {
         Some((AdvertisementCarrier::ScanResponse, _)) => FallbackReason::ScanResponseRejected,
         Some((AdvertisementCarrier::Extended, _)) => FallbackReason::ExtendedRejected,
@@ -1089,10 +1175,14 @@ fn build_candidate(
     profile: &CapabilityProfile,
     base_payload: &[u8],
     full_payload: Option<&[u8]>,
-) -> Result<AdvertisementCandidate, BudgetRejection> {
+) -> Result<AdvertisementCandidate, CandidateBuildError> {
     match carrier {
         AdvertisementCarrier::Extended => {
-            let payload = full_payload.unwrap_or(base_payload);
+            let payload =
+                full_payload.ok_or_else(|| malformed_payload(carrier, 0, FULL_PAYLOAD_LEN))?;
+            if payload.len() != FULL_PAYLOAD_LEN {
+                return Err(malformed_payload(carrier, payload.len(), FULL_PAYLOAD_LEN));
+            }
             let secondary_channel = profile
                 .capabilities
                 .supported_secondary_channels
@@ -1101,36 +1191,41 @@ fn build_candidate(
                 .unwrap_or_else(|| "1M".to_owned());
             let candidate = AdvertisementCandidate {
                 carrier,
-                manufacturer_data: payload.to_vec(),
+                manufacturer_data: Some(payload.to_vec()),
                 scan_response_manufacturer_data: None,
                 secondary_channel: Some(secondary_channel),
             };
-            candidate
-                .validate(profile.capabilities.max_adv_len)
-                .map(|()| candidate)
+            candidate.validate(profile.capabilities.max_adv_len)?;
+            Ok(candidate)
         }
         AdvertisementCarrier::ScanResponse => {
-            let scan_payload = full_payload.unwrap_or(base_payload);
+            let full_payload =
+                full_payload.ok_or_else(|| malformed_payload(carrier, 0, FULL_PAYLOAD_LEN))?;
+            if full_payload.len() != FULL_PAYLOAD_LEN {
+                return Err(malformed_payload(
+                    carrier,
+                    full_payload.len(),
+                    FULL_PAYLOAD_LEN,
+                ));
+            }
             let candidate = AdvertisementCandidate {
                 carrier,
-                manufacturer_data: base_payload.to_vec(),
-                scan_response_manufacturer_data: Some(scan_payload.to_vec()),
+                manufacturer_data: None,
+                scan_response_manufacturer_data: Some(full_payload.to_vec()),
                 secondary_channel: None,
             };
-            candidate
-                .validate(profile.capabilities.max_adv_len)
-                .map(|()| candidate)
+            candidate.validate(profile.capabilities.max_adv_len)?;
+            Ok(candidate)
         }
         AdvertisementCarrier::LegacyBase | AdvertisementCarrier::BaseFallback => {
             let candidate = AdvertisementCandidate {
                 carrier,
-                manufacturer_data: base_payload.to_vec(),
+                manufacturer_data: Some(base_payload.to_vec()),
                 scan_response_manufacturer_data: None,
                 secondary_channel: None,
             };
-            candidate
-                .validate(profile.capabilities.max_adv_len)
-                .map(|()| candidate)
+            candidate.validate(profile.capabilities.max_adv_len)?;
+            Ok(candidate)
         }
     }
 }
@@ -1311,7 +1406,7 @@ pub async fn register_candidates<B: AdvertisementBackend>(
         let candidate =
             match build_candidate(carrier, profile, &base_payload, full_payload.as_deref()) {
                 Ok(candidate) => candidate,
-                Err(rejection) => {
+                Err(CandidateBuildError::Budget(rejection)) => {
                     let class = RejectionClass::PayloadSizeRejected;
                     warn!(
                         event = "advertisement.registration",
@@ -1340,6 +1435,33 @@ pub async fn register_candidates<B: AdvertisementBackend>(
                             "BLE advertisement registration failed with no remaining carriers"
                         );
                         return Err(AdvertiserExit::RegistrationFailed { carrier, class });
+                    }
+                    index += 1;
+                    continue;
+                }
+                Err(CandidateBuildError::Malformed(malformed)) => {
+                    let class = RejectionClass::InvalidPayload;
+                    warn!(
+                        event = "advertisement.registration",
+                        carrier = %malformed.carrier,
+                        outcome = %class,
+                        payload_bytes = malformed.actual_bytes,
+                        expected_bytes = malformed.expected_bytes,
+                        payload_status = "malformed",
+                        "BLE advertisement candidate has malformed manufacturer data"
+                    );
+                    previous_rejection = Some((carrier, class));
+                    if index + 1 >= order.len() {
+                        error!(
+                            event = "advertisement.registration",
+                            carrier = %malformed.carrier,
+                            outcome = %class,
+                            payload_bytes = malformed.actual_bytes,
+                            expected_bytes = malformed.expected_bytes,
+                            payload_status = "malformed",
+                            "BLE advertisement construction failed with no remaining carriers"
+                        );
+                        return Err(AdvertiserExit::CandidateBuildFailed { carrier, class });
                     }
                     index += 1;
                     continue;
@@ -1395,6 +1517,7 @@ pub async fn register_candidates<B: AdvertisementBackend>(
                             return Err(AdvertiserExit::AdapterNotReady { carrier });
                         }
                         RejectionClass::PayloadSizeRejected
+                        | RejectionClass::InvalidPayload
                         | RejectionClass::CapabilityRejected
                         | RejectionClass::Unknown => {
                             warn!(
@@ -1457,46 +1580,108 @@ pub async fn register_candidates<B: AdvertisementBackend>(
     })
 }
 
+/// Runtime view of the production advertiser for diagnostics and `seuil status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvertiserSnapshot {
+    pub registered: bool,
+    pub carrier: Option<AdvertisementCarrier>,
+    pub buds_owned: bool,
+    pub audio_state: AudioState,
+}
+
+impl Default for AdvertiserSnapshot {
+    fn default() -> Self {
+        Self {
+            registered: false,
+            carrier: None,
+            buds_owned: false,
+            audio_state: AudioState::Idle,
+        }
+    }
+}
+
+/// Shared advertiser snapshot updated by the advertiser task.
+pub type SharedAdvertiserSnapshot = Arc<StdMutex<AdvertiserSnapshot>>;
+
+fn publish_advertiser_snapshot(
+    status: Option<&SharedAdvertiserSnapshot>,
+    snapshot: AdvertiserSnapshot,
+) {
+    if let Some(status) = status {
+        *status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
+    }
+}
+
 /// Keep an account-bound MCF advertisement in sync with local state.
 ///
 /// [FR-042][FR-043][FR-044] Capabilities are queried before the first
 /// registration attempt; rotating or changing state re-registers through the
 /// same backend. Adapter-not-ready and exhausted registration return a typed
 /// exit instead of looping.
+#[allow(dead_code)] // Public lightweight seam used by tests; production passes a snapshot.
 pub async fn advertiser_task<B: AdvertisementBackend>(
+    backend: B,
+    key_derivation: BleKeyDerivation,
+    update_rx: tokio::sync::mpsc::Receiver<AdvUpdate>,
+) -> Result<(), AdvertiserExit> {
+    advertiser_task_with_status(backend, key_derivation, update_rx, None).await
+}
+
+/// Production advertiser task that also publishes its runtime snapshot.
+pub async fn advertiser_task_with_status<B: AdvertisementBackend>(
     backend: B,
     mut key_derivation: BleKeyDerivation,
     mut update_rx: tokio::sync::mpsc::Receiver<AdvUpdate>,
+    status: Option<SharedAdvertiserSnapshot>,
 ) -> Result<(), AdvertiserExit> {
     let bt_address = super::load_bt_address().map_err(|_| AdvertiserExit::StartupFailed {
         reason: "bluetooth_address_unavailable",
     })?;
-    advertiser_loop(&backend, &mut key_derivation, &mut update_rx, bt_address).await
+    let result = advertiser_loop_with_status(
+        &backend,
+        &mut key_derivation,
+        &mut update_rx,
+        bt_address,
+        status.clone(),
+    )
+    .await;
+    if result.is_err() {
+        publish_advertiser_snapshot(status.as_ref(), AdvertiserSnapshot::default());
+    }
+    result
 }
 
 /// Advertiser loop with the Bluetooth address hint supplied by the caller.
+#[allow(dead_code)] // Public seam used by tests; production uses the snapshot variant.
 pub async fn advertiser_loop<B: AdvertisementBackend>(
     backend: &B,
     key_derivation: &mut BleKeyDerivation,
     update_rx: &mut tokio::sync::mpsc::Receiver<AdvUpdate>,
     bt_address: [u8; 6],
 ) -> Result<(), AdvertiserExit> {
+    advertiser_loop_with_status(backend, key_derivation, update_rx, bt_address, None).await
+}
+
+/// Advertiser loop that optionally publishes a diagnostics snapshot.
+pub async fn advertiser_loop_with_status<B: AdvertisementBackend>(
+    backend: &B,
+    key_derivation: &mut BleKeyDerivation,
+    update_rx: &mut tokio::sync::mpsc::Receiver<AdvUpdate>,
+    bt_address: [u8; 6],
+    status: Option<SharedAdvertiserSnapshot>,
+) -> Result<(), AdvertiserExit> {
     let profile = query_capability_profile(backend).await;
     let mut audio_state = AudioState::Idle;
     let mut buds: Option<BudsAdRecord> = None;
-    let mut suppressed = false;
-    let mut registered = true;
-
-    let mut carrier = register_account_state(
-        backend,
-        &profile,
-        key_derivation,
-        audio_state,
-        bt_address,
-        buds,
-    )
-    .await?;
-    info!(?audio_state, %carrier, "BLE advertisement started");
+    // Only the host that owns the Buds advertises to the phone. Everything is
+    // derived from the coordinator's latest desired state so a restarted
+    // advertiser cannot stay unsuppressed or keep stale audio/Buds state.
+    let mut registered = false;
+    let mut snapshot = AdvertiserSnapshot::default();
+    publish_advertiser_snapshot(status.as_ref(), snapshot.clone());
+    info!("BLE advertiser ready; waiting for Buds ownership");
 
     let rotation_period = Duration::from_secs(43_200);
     let mut rotation_timer = tokio::time::interval_at(
@@ -1512,9 +1697,9 @@ pub async fn advertiser_loop<B: AdvertisementBackend>(
                     continue;
                 }
                 if let Err(error) = backend.unregister().await {
-                    debug!("BLE advertisement unregister before rotation failed: {error}");
+                    warn!("BLE advertisement unregister before rotation failed: {error}");
                 }
-                carrier = register_account_state(
+                let carrier = register_account_state(
                     backend,
                     &profile,
                     key_derivation,
@@ -1523,6 +1708,13 @@ pub async fn advertiser_loop<B: AdvertisementBackend>(
                     buds,
                 )
                 .await?;
+                snapshot = AdvertiserSnapshot {
+                    registered: true,
+                    carrier: Some(carrier),
+                    buds_owned: buds.is_some(),
+                    audio_state,
+                };
+                publish_advertiser_snapshot(status.as_ref(), snapshot.clone());
                 info!(rotated, %carrier, "BLE advertisement rotation refreshed");
             }
             next_update = update_rx.recv() => {
@@ -1538,38 +1730,37 @@ pub async fn advertiser_loop<B: AdvertisementBackend>(
                     }
                     AdvUpdate::Buds(next_buds) => {
                         let changed = next_buds != buds;
-                        if next_buds.is_some() {
-                            suppressed = false;
-                        }
                         buds = next_buds;
                         changed
                     }
-                    AdvUpdate::Suppress(next_suppressed) => {
-                        let changed = next_suppressed != suppressed;
-                        suppressed = next_suppressed;
-                        changed
-                    }
                 };
-                let want_registered = !suppressed || buds.is_some();
+                let want_registered = buds.is_some();
                 if registered == want_registered && !changed && !rotated {
                     continue;
                 }
                 if !want_registered {
                     if registered {
                         if let Err(error) = backend.unregister().await {
-                            debug!("BLE advertisement unregister before suppression failed: {error}");
+                            warn!("BLE advertisement unregister when losing the Buds failed: {error}");
                         }
                         registered = false;
-                        info!("BLE advertisement suppressed while another host owns the Buds");
+                        info!("BLE advertisement cleared: this host does not own the Buds");
                     }
+                    snapshot = AdvertiserSnapshot {
+                        registered: false,
+                        carrier: None,
+                        buds_owned: buds.is_some(),
+                        audio_state,
+                    };
+                    publish_advertiser_snapshot(status.as_ref(), snapshot.clone());
                     continue;
                 }
-                if registered {
-                    if let Err(error) = backend.unregister().await {
-                        debug!("BLE advertisement unregister before update failed: {error}");
-                    }
+                if registered
+                    && let Err(error) = backend.unregister().await
+                {
+                    warn!("BLE advertisement unregister before update failed: {error}");
                 }
-                carrier = register_account_state(
+                let carrier = register_account_state(
                     backend,
                     &profile,
                     key_derivation,
@@ -1579,7 +1770,14 @@ pub async fn advertiser_loop<B: AdvertisementBackend>(
                 )
                 .await?;
                 registered = true;
-                info!(?audio_state, ?buds, suppressed, rotated, %carrier, "BLE advertisement updated");
+                snapshot = AdvertiserSnapshot {
+                    registered: true,
+                    carrier: Some(carrier),
+                    buds_owned: buds.is_some(),
+                    audio_state,
+                };
+                publish_advertiser_snapshot(status.as_ref(), snapshot.clone());
+                info!(?audio_state, ?buds, rotated, %carrier, "BLE advertisement updated");
             }
         }
     }
@@ -1625,8 +1823,13 @@ impl BlueZAdvertisementBackend {
         &self,
         candidate: &AdvertisementCandidate,
     ) -> Result<(), RegistrationError> {
+        let payload = candidate
+            .manufacturer_data
+            .as_ref()
+            .filter(|payload| !payload.is_empty())
+            .ok_or_else(RegistrationError::unknown)?;
         let mut mfg_map = BTreeMap::new();
-        mfg_map.insert(SAMSUNG_COMPANY_ID, candidate.manufacturer_data.clone());
+        mfg_map.insert(SAMSUNG_COMPANY_ID, payload.clone());
         let le_adv = bluer::adv::Advertisement {
             advertisement_type: bluer::adv::Type::Peripheral,
             manufacturer_data: mfg_map,
@@ -1868,16 +2071,76 @@ fn next_advertisement_path() -> String {
 }
 
 fn manufacturer_property(
-    payload: &[u8],
+    payload: Option<&[u8]>,
 ) -> zbus::fdo::Result<HashMap<u16, zbus::zvariant::OwnedValue>> {
+    let Some(payload) = payload else {
+        return Ok(HashMap::new());
+    };
+    if payload.is_empty() {
+        return Err(zbus::fdo::Error::InvalidArgs(
+            "empty manufacturer payload".into(),
+        ));
+    }
     let value = zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(payload.to_vec()))
         .map_err(|error| zbus::fdo::Error::Failed(format!("encode manufacturer data: {error}")))?;
     Ok(HashMap::from([(SAMSUNG_COMPANY_ID, value)]))
 }
 
+#[cfg(test)]
+mod manufacturer_property_tests {
+    use super::*;
+
+    #[test]
+    fn scan_response_interface_getters_expose_empty_primary_and_complete_payload() {
+        let payload = (0..FULL_PAYLOAD_LEN as u8).collect::<Vec<_>>();
+        let advertisement = ScanResponseAdvertisement {
+            manufacturer_data: None,
+            scan_response_manufacturer_data: payload.clone(),
+        };
+        let primary = advertisement
+            .manufacturer_data()
+            .expect("primary property getter succeeds");
+        assert!(primary.is_empty(), "no primary Samsung entry is emitted");
+        let response = advertisement
+            .scan_response_manufacturer_data()
+            .expect("scan-response property getter succeeds");
+        assert_eq!(response.len(), 1);
+        let emitted = Vec::<u8>::try_from(
+            response
+                .get(&SAMSUNG_COMPANY_ID)
+                .expect("scan response has the Samsung company entry")
+                .clone(),
+        )
+        .expect("scan-response value is a byte array");
+        assert_eq!(emitted, payload);
+        assert_eq!(emitted.len(), FULL_PAYLOAD_LEN);
+    }
+
+    #[test]
+    fn manufacturer_property_preserves_absence_and_rejects_empty_payloads() {
+        assert!(
+            manufacturer_property(None)
+                .expect("absent data produces an empty property map")
+                .is_empty()
+        );
+        assert!(manufacturer_property(Some(&[])).is_err());
+
+        let map = manufacturer_property(Some(&[0x22, 0x26]))
+            .expect("non-empty data produces one manufacturer entry");
+        assert_eq!(map.len(), 1);
+        let payload = Vec::<u8>::try_from(
+            map.get(&SAMSUNG_COMPANY_ID)
+                .expect("Samsung company ID is present")
+                .clone(),
+        )
+        .expect("D-Bus manufacturer value is a byte array");
+        assert_eq!(payload, [0x22, 0x26]);
+    }
+}
+
 /// Custom `org.bluez.LEAdvertisement1` object carrying extended advertising.
 struct ExtendedAdvertisement {
-    manufacturer_data: Vec<u8>,
+    manufacturer_data: Option<Vec<u8>>,
     secondary_channel: String,
 }
 
@@ -1890,7 +2153,7 @@ impl ExtendedAdvertisement {
 
     #[zbus(property)]
     fn manufacturer_data(&self) -> zbus::fdo::Result<HashMap<u16, zbus::zvariant::OwnedValue>> {
-        manufacturer_property(&self.manufacturer_data)
+        manufacturer_property(self.manufacturer_data.as_deref())
     }
 
     #[zbus(property)]
@@ -1904,9 +2167,9 @@ impl ExtendedAdvertisement {
     }
 }
 
-/// Custom `org.bluez.LEAdvertisement1` object carrying base data and scan response.
+/// Custom `org.bluez.LEAdvertisement1` object carrying a scan-response MCF envelope.
 struct ScanResponseAdvertisement {
-    manufacturer_data: Vec<u8>,
+    manufacturer_data: Option<Vec<u8>>,
     scan_response_manufacturer_data: Vec<u8>,
 }
 
@@ -1919,14 +2182,14 @@ impl ScanResponseAdvertisement {
 
     #[zbus(property)]
     fn manufacturer_data(&self) -> zbus::fdo::Result<HashMap<u16, zbus::zvariant::OwnedValue>> {
-        manufacturer_property(&self.manufacturer_data)
+        manufacturer_property(self.manufacturer_data.as_deref())
     }
 
     #[zbus(property)]
     fn scan_response_manufacturer_data(
         &self,
     ) -> zbus::fdo::Result<HashMap<u16, zbus::zvariant::OwnedValue>> {
-        manufacturer_property(&self.scan_response_manufacturer_data)
+        manufacturer_property(Some(&self.scan_response_manufacturer_data))
     }
 
     /// BlueZ calls Release when it tears down a registered advertisement.

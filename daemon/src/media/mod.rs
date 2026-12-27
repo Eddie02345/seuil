@@ -10,6 +10,7 @@
 //! a task death is visible and the monitor restarts.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +75,10 @@ pub enum MediaEvent {
     /// MPRIS player state changed. MPRIS is a secondary signal and never
     /// triggers a handoff on its own. [FR-016]
     PlayerStateChanged { player_name: String, playing: bool },
+    /// Gamescope gained focus for a Steam game in Gaming Mode. This is an
+    /// activity hint, not proof of audio on its own; the monitor emits it only
+    /// while a held game stream is present.
+    GameFocus,
 }
 
 /// Runtime knobs for the activity monitor, read from config.toml. [FR-016]
@@ -114,6 +119,9 @@ pub struct StreamSample {
     pub volume: f32,
     pub media_class: String,
     pub media_role: String,
+    pub application_name: String,
+    pub node_name: String,
+    pub application_process_id: Option<u32>,
 }
 
 impl Default for StreamSample {
@@ -126,6 +134,9 @@ impl Default for StreamSample {
             volume: 1.0,
             media_class: String::new(),
             media_role: String::new(),
+            application_name: String::new(),
+            node_name: String::new(),
+            application_process_id: None,
         }
     }
 }
@@ -151,7 +162,37 @@ impl StreamSample {
         let role = self.media_role.to_ascii_lowercase();
         let communication =
             role.contains("communication") || role.contains("phone") || role.contains("voice");
-        !capture && !communication
+        // Notification/alert/event sounds are transient system feedback, not
+        // media playback, and must never trigger a handoff.
+        let non_media_role =
+            role.contains("notification") || role.contains("alert") || role.contains("event");
+        // Accessibility/speech-dispatcher dummy sinks are permanently open but
+        // produce no audio and can close a monitor tap without a real stream
+        // ending. Never let them drive media activity.
+        let app = self.application_name.to_ascii_lowercase();
+        let node = self.node_name.to_ascii_lowercase();
+        let dummy = app.contains("speech-dispatcher-dummy")
+            || node.contains("speech-dispatcher-dummy")
+            || app == "sd_dummy"
+            || node == "sd_dummy";
+        !capture && !communication && !non_media_role && !dummy
+    }
+
+    /// True when this playback stream belongs to a game session.
+    ///
+    /// A game-held stream stays active while the application is still running
+    /// even through silent menus or loading screens. Recognition uses the
+    /// PipeWire `Game` role, or a Steam game scope / `reaper SteamLaunch`
+    /// ancestor for the stream's owning process.
+    pub fn is_game_stream(&self) -> bool {
+        if !self.is_media_stream() {
+            return false;
+        }
+        let role = self.media_role.to_ascii_lowercase();
+        role.contains("game")
+            || self
+                .application_process_id
+                .is_some_and(process_is_steam_game)
     }
 
     /// Cheap prefilter that decides which streams get a peak tap.
@@ -330,15 +371,34 @@ async fn run_monitor(
     // so an empty poll is normal. Only report a stop after the stream has
     // stayed below the threshold for stop_hold. [FR-026]
     let mut below_since: Option<Instant> = None;
+    let mut focus_game = false;
+    let mut next_focus_check = Instant::now() - Duration::from_secs(1);
 
     loop {
         let sampled_at = Instant::now();
-        match evaluate_activity(&mut taps, &settings).await {
-            Ok(above) => {
+        if sampled_at >= next_focus_check {
+            let focused = if gamescope_session_available() {
+                focused_steam_game().await
+            } else {
+                false
+            };
+            if focused
+                && !focus_game
+                && !tx.is_closed()
+                && tx.send(MediaEvent::GameFocus).await.is_err()
+            {
+                return true;
+            }
+            focus_game = focused;
+            next_focus_check = Instant::now() + Duration::from_secs(2);
+        }
+        match evaluate_activity(&mut taps, &settings, focus_game).await {
+            Ok(reading) => {
                 if !probe_healthy {
                     info!("The PipeWire activity probe recovered");
                     probe_healthy = true;
                 }
+                let above = reading.above || reading.game_held;
                 let started = window.update(above, sampled_at, settings.window);
                 let active = hold_active(
                     above,
@@ -350,13 +410,18 @@ async fn run_monitor(
                 );
                 if active != last_active.load(Ordering::Relaxed) {
                     last_active.store(active, Ordering::Relaxed);
+                    let stream_name = if reading.game_held {
+                        "steam_game"
+                    } else {
+                        "pipewire"
+                    };
                     let event = if active {
                         MediaEvent::AudioStarted {
-                            stream_name: "pipewire".into(),
+                            stream_name: stream_name.into(),
                         }
                     } else {
                         MediaEvent::AudioStopped {
-                            stream_name: "pipewire".into(),
+                            stream_name: stream_name.into(),
                         }
                     };
                     if tx.send(event).await.is_err() {
@@ -420,9 +485,17 @@ fn hold_active(
 async fn evaluate_activity(
     taps: &mut TapPool,
     settings: &MediaSettings,
-) -> std::result::Result<bool, ProbeFailure> {
+    focus_game: bool,
+) -> std::result::Result<ActivityReading, ProbeFailure> {
     let streams = probe_sink_inputs(settings.probe_timeout).await?;
-    taps.is_active(&streams, settings).await
+    taps.is_active(&streams, settings, focus_game).await
+}
+
+/// One activity probe: audible media and whether a held game stream is present.
+#[derive(Debug, Clone, Copy, Default)]
+struct ActivityReading {
+    above: bool,
+    game_held: bool,
 }
 
 /// Runs the activity probe with a timeout. [FR-018]
@@ -521,6 +594,12 @@ fn parse_sink_inputs(text: &str) -> Vec<StreamSample> {
             sample.media_class = unquote(value);
         } else if let Some(value) = trimmed.strip_prefix("media.role =") {
             sample.media_role = unquote(value);
+        } else if let Some(value) = trimmed.strip_prefix("application.name =") {
+            sample.application_name = unquote(value);
+        } else if let Some(value) = trimmed.strip_prefix("node.name =") {
+            sample.node_name = unquote(value);
+        } else if let Some(value) = trimmed.strip_prefix("application.process.id =") {
+            sample.application_process_id = unquote(value).parse::<u32>().ok();
         }
     }
 
@@ -562,6 +641,150 @@ fn unquote(value: &str) -> String {
     value.trim().trim_matches('"').to_string()
 }
 
+/// Reads the Gamescope session environment file when Gaming Mode is active.
+fn gamescope_display() -> Option<String> {
+    if let Ok(display) = std::env::var("SEUIL_GAMESCOPE_DISPLAY")
+        && !display.trim().is_empty()
+    {
+        return Some(display);
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let environment = PathBuf::from(runtime).join("gamescope-environment");
+    let text = std::fs::read_to_string(environment).ok()?;
+    text.lines().find_map(|line| {
+        line.strip_prefix("DISPLAY=")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn gamescope_session_available() -> bool {
+    gamescope_display().is_some()
+}
+
+/// True when Gamescope currently reports a focused Steam game (not the Steam UI).
+async fn focused_steam_game() -> bool {
+    let Some(display) = gamescope_display() else {
+        return false;
+    };
+    let command = tokio::process::Command::new("xprop")
+        .args([
+            "-display",
+            &display,
+            "-root",
+            "GAMESCOPE_FOCUSED_APP_GFX",
+            "GAMESCOPE_FOCUSED_APP",
+        ])
+        .kill_on_drop(true)
+        .output();
+    let output = match tokio::time::timeout(Duration::from_millis(300), command).await {
+        Ok(Ok(output)) if output.status.success() => output.stdout,
+        Ok(Ok(output)) => {
+            debug!(
+                status = %output.status,
+                "Gamescope focus probe failed"
+            );
+            return false;
+        }
+        Ok(Err(error)) => {
+            debug!(%error, "Gamescope focus probe unavailable");
+            return false;
+        }
+        Err(_) => {
+            debug!("Gamescope focus probe timed out");
+            return false;
+        }
+    };
+    parse_xprop_focused_game(&String::from_utf8_lossy(&output)).is_some()
+}
+
+/// Extracts the focused Steam app ID from xprop output; ID 769 is Steam UI.
+fn parse_xprop_focused_game(output: &str) -> Option<u64> {
+    let mut focused = None;
+    let mut focused_gfx = None;
+    for line in output.lines() {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let Ok(value) = value.trim().parse::<u64>() else {
+            continue;
+        };
+        if name.trim_start().starts_with("GAMESCOPE_FOCUSED_APP_GFX") {
+            focused_gfx = Some(value);
+        } else if name.trim_start().starts_with("GAMESCOPE_FOCUSED_APP") {
+            focused = Some(value);
+        }
+    }
+    let valid = |value: u64| value != 0 && value != 769;
+    focused_gfx
+        .filter(|value| valid(*value))
+        .or_else(|| focused.filter(|value| valid(*value)))
+}
+
+/// True when the PID belongs to a Steam-launched game process tree.
+fn process_is_steam_game(pid: u32) -> bool {
+    if pid == 0 || pid == u32::MAX {
+        return false;
+    }
+    if let Ok(cgroup) = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        && cgroup_is_steam_game(&cgroup)
+    {
+        return true;
+    }
+    if let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ"))
+        && environ_has_steam_game(&environ)
+    {
+        return true;
+    }
+    let mut current = pid;
+    for _ in 0..12 {
+        let Some(parent) = proc_ppid(current) else {
+            break;
+        };
+        if parent <= 1 || parent == current {
+            break;
+        }
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{parent}/cmdline"))
+            && cmdline_indicates_steam_launch(&cmdline)
+        {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+fn cgroup_is_steam_game(cgroup: &str) -> bool {
+    cgroup.lines().any(|line| {
+        line.split('/')
+            .any(|part| part.starts_with("app-steam-app") && part.ends_with(".scope"))
+    })
+}
+
+fn cmdline_indicates_steam_launch(cmdline: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(cmdline);
+    text.contains("reaper") && text.contains("SteamLaunch") && text.contains("AppId=")
+}
+
+fn environ_has_steam_game(environ: &[u8]) -> bool {
+    environ.split(|byte| *byte == 0).any(|entry| {
+        let text = String::from_utf8_lossy(entry);
+        ["SteamAppId=", "SteamGameId=", "STEAM_COMPAT_APP_ID="]
+            .iter()
+            .any(|prefix| {
+                text.strip_prefix(prefix)
+                    .is_some_and(|value| !value.is_empty() && value != "0")
+            })
+    })
+}
+
+fn proc_ppid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1.trim_start();
+    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
 /// Owns the live peak taps and reconciles them with the stream listing.
 ///
 /// [FR-016] One tap records one playback stream. Taps open for the first
@@ -581,18 +804,22 @@ impl TapPool {
     }
 
     /// Reconciles taps with the listing and returns whether any tapped stream
-    /// is currently above the configured peak threshold. [FR-016]
+    /// is currently above the configured peak threshold, plus whether a game
+    /// currently holds an eligible stream open. [FR-016]
     async fn is_active(
         &mut self,
         streams: &[StreamSample],
         settings: &MediaSettings,
-    ) -> std::result::Result<bool, ProbeFailure> {
+        focus_game: bool,
+    ) -> std::result::Result<ActivityReading, ProbeFailure> {
         let candidates: Vec<&StreamSample> = streams
             .iter()
             .filter(|stream| stream.is_tap_candidate())
             .collect();
         let candidate_indices: HashSet<u32> =
             candidates.iter().map(|stream| stream.index).collect();
+        let game_held = candidates.iter().any(|stream| stream.is_game_stream())
+            || (focus_game && !candidates.is_empty());
 
         // Existing taps stay while their stream is still a candidate; the rest
         // are killed and dropped so no subprocess outlives its stream.
@@ -645,16 +872,21 @@ impl TapPool {
                     }
                 }
                 Err(failure) => {
-                    // [FR-018] A failing tap holds the last known state. Drop it
-                    // so the next tick can respawn it and recover.
+                    // A single stream tap closing must not blind the monitor to
+                    // other streams. Drop it and continue; the next tick can
+                    // respawn it if the stream is still listed.
                     if let Some(mut tap) = self.taps.remove(&index) {
                         tap.close();
                     }
-                    return Err(failure);
+                    debug!(
+                        stream_index = index,
+                        %failure,
+                        "Stream tap failed; continuing with the remaining streams"
+                    );
                 }
             }
         }
-        Ok(above)
+        Ok(ActivityReading { above, game_held })
     }
 }
 
@@ -978,6 +1210,82 @@ mod tests {
         assert!(!activity.update(true, start, window));
         assert!(!activity.update(false, start + Duration::from_millis(100), window));
         assert!(!activity.update(true, start + Duration::from_millis(150), window));
+    }
+
+    #[test]
+    fn parses_process_identity_and_filters_non_media_roles() {
+        let text = "\
+Sink Input #88
+\tCorked: no
+\tMute: no
+\tProperties:
+\t\tapplication.name = \"speech-dispatcher-dummy\"
+\t\tnode.name = \"speech-dispatcher-dummy\"
+\t\tapplication.process.id = \"1234\"
+\t\tmedia.class = \"Stream/Output/Audio\"
+\t\tmedia.role = \"music\"
+Sink Input #99
+\tState: RUNNING
+\tCorrupted: no
+\tMute: no
+\tProperties:
+\t\tapplication.name = \"Firefox\"
+\t\tapplication.process.id = \"4321\"
+\t\tmedia.class = \"Stream/Output/Audio\"
+\t\tmedia.role = \"Notification\"
+";
+        let samples = parse_sink_inputs(text);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].application_process_id, Some(1234));
+        assert!(!samples[0].is_tap_candidate(), "dummy sink is filtered");
+        assert!(
+            !samples[1].is_media_stream(),
+            "notification role is not media"
+        );
+        assert!(
+            !samples[1].is_tap_candidate(),
+            "notification role is filtered"
+        );
+        assert_eq!(samples[1].application_process_id, Some(4321));
+    }
+
+    #[test]
+    fn steam_game_process_markers_are_recognized() {
+        assert!(cgroup_is_steam_game(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-steam-app413150-1234.scope"
+        ));
+        assert!(!cgroup_is_steam_game(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.mozilla.firefox-1.scope"
+        ));
+        assert!(cmdline_indicates_steam_launch(
+            b"reaper\0SteamLaunch\0AppId=413150\0--\0game\0"
+        ));
+        assert!(!cmdline_indicates_steam_launch(b"firefox\0"));
+        assert!(environ_has_steam_game(
+            b"SteamAppId=413150\0PATH=/usr/bin\0"
+        ));
+        assert!(!environ_has_steam_game(b"SteamAppId=0\0"));
+    }
+
+    #[test]
+    fn gamescope_xprop_focus_ignores_steam_ui() {
+        assert_eq!(
+            parse_xprop_focused_game(
+                "GAMESCOPE_FOCUSED_APP(CARDINAL) = 769\nGAMESCOPE_FOCUSED_APP_GFX(CARDINAL) = 413150\n"
+            ),
+            Some(413150)
+        );
+        assert_eq!(
+            parse_xprop_focused_game("GAMESCOPE_FOCUSED_APP(CARDINAL) = 413150\n"),
+            Some(413150)
+        );
+        assert_eq!(
+            parse_xprop_focused_game(
+                "GAMESCOPE_FOCUSED_APP(CARDINAL) = 769\nGAMESCOPE_FOCUSED_APP_GFX(CARDINAL) = 769\n"
+            ),
+            None
+        );
+        assert_eq!(parse_xprop_focused_game("not X11 output"), None);
     }
 
     #[test]

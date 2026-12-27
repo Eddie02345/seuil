@@ -22,6 +22,7 @@ mod protocol;
 mod rfcomm;
 mod sdp;
 mod setup;
+mod status;
 
 use anyhow::{Context, Result};
 use bluer::Adapter;
@@ -138,6 +139,13 @@ enum Commands {
         json: bool,
     },
 
+    /// Show the running daemon's current handoff state (for debugging)
+    Status {
+        /// Print the runtime snapshot as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Run the Desktop Mode setup, doctor, and BlueZ guidance GUI
     Gui,
 
@@ -211,6 +219,10 @@ fn media_observation(event: &media::MediaEvent) -> MediaObservation {
         media::MediaEvent::PlayerStateChanged { playing, .. } => {
             MediaObservation::PlayerPlaying(*playing)
         }
+        // A focused Steam game is a fresh request opportunity when local
+        // playback is already continuously active (for example after the phone
+        // held the Buds during a game).
+        media::MediaEvent::GameFocus => MediaObservation::AudioStarted,
     }
 }
 
@@ -232,6 +244,85 @@ fn next_hfp_call_observation(
             })
         }
         _ => None,
+    }
+}
+
+/// Replays the coordinator's complete desired advertisement state to a newly
+/// started advertiser. Audio and Buds are sent as one ordered pair so a
+/// transport restart while the Buds are streaming cannot leave stale state.
+async fn sync_advertiser_state(
+    coordinator: &HandoffCoordinator,
+    sender: Option<tokio::sync::mpsc::Sender<ble::AdvUpdate>>,
+) {
+    let Some(tx) = sender else {
+        return;
+    };
+    let desired = coordinator.desired_advertising();
+    if tx.send(ble::AdvUpdate::Audio(desired.audio)).await.is_err() {
+        warn!("BLE advertiser stopped; audio state not replayed");
+        return;
+    }
+    if tx.send(ble::AdvUpdate::Buds(desired.buds)).await.is_err() {
+        warn!("BLE advertiser stopped; Buds ownership not replayed");
+    }
+}
+
+/// Writes the runtime status snapshot when meaningful state changes or as a
+/// 10-second heartbeat for liveness checks. Failures are logged, never fatal.
+#[allow(clippy::too_many_arguments)]
+fn write_runtime_status_if_changed(
+    cli: &Cli,
+    coordinator: &HandoffCoordinator,
+    transport: &TransportSessions,
+    command_channels: &CommandChannels,
+    last_status: &mut Option<status::RuntimeStatus>,
+    last_write: &mut Instant,
+    now: Instant,
+) {
+    let desired = coordinator.desired_advertising();
+    let advertiser = transport.advertiser_snapshot();
+    let snapshot = status::RuntimeStatus {
+        pid: std::process::id(),
+        updated_at: status::RuntimeStatus::now_secs(),
+        phone: cli.phone.clone(),
+        buds: cli.buds.clone(),
+        audio: match desired.audio {
+            AudioState::Streaming => "streaming".to_string(),
+            AudioState::Idle => "idle".to_string(),
+            AudioState::Disconnected => "disconnected".to_string(),
+        },
+        buds_owned: desired.buds.is_some(),
+        call_active: coordinator.call_active(),
+        command_channels: lock_or_recover(command_channels).len(),
+        advertiser_registered: advertiser.registered,
+        advertiser_carrier: advertiser
+            .carrier
+            .map(|carrier| carrier.as_str().to_string()),
+        advertiser_buds_owned: advertiser.buds_owned,
+        advertiser_audio: match advertiser.audio_state {
+            AudioState::Streaming => "streaming".to_string(),
+            AudioState::Idle => "idle".to_string(),
+            AudioState::Disconnected => "disconnected".to_string(),
+        },
+        last_ownership_record: coordinator.last_ownership_record().map(str::to_string),
+        last_route_record: coordinator.last_route_record().map(str::to_string),
+        last_acquisition_skip: coordinator.last_acquisition_skip().map(str::to_string),
+    };
+    let unchanged = last_status
+        .as_ref()
+        .is_some_and(|previous| previous.same_content(&snapshot));
+    if unchanged && now.duration_since(*last_write) < Duration::from_secs(10) {
+        return;
+    }
+    match status::write_runtime_status(&snapshot) {
+        Ok(()) => {
+            *last_status = Some(snapshot);
+            *last_write = now;
+        }
+        Err(error) => {
+            warn!("Could not write runtime status snapshot: {error:#}");
+            *last_write = now;
+        }
     }
 }
 
@@ -391,6 +482,18 @@ async fn handle_incoming_phone_command(
     advertiser: Option<mpsc::Sender<ble::AdvUpdate>>,
     now: Instant,
 ) {
+    if let ble::coc_session::IncomingCommand::BudsSwitchRequest { address, .. } = &incoming
+        && let Some(expected) = wiring.buds_address
+        && *address != expected
+    {
+        warn!(
+            peer = %peer,
+            requested = %hex::encode(address),
+            configured = %hex::encode(expected),
+            "Ignoring a phone handoff request for a different Buds address"
+        );
+        return;
+    }
     let effects = apply_incoming_command(coordinator, peer, incoming, now);
     if !effects.is_empty() {
         let ctx = wiring.effect_context(advertiser, Some(peer.to_string()));
@@ -464,6 +567,9 @@ async fn main() -> Result<()> {
 
     if let Some(Commands::Doctor { json }) = cli.command.as_ref() {
         std::process::exit(doctor::run(&cli, *json).await);
+    }
+    if let Some(Commands::Status { json }) = cli.command.as_ref() {
+        std::process::exit(status::run(*json));
     }
     if let Some(Commands::Setup {
         reauth,
@@ -730,10 +836,10 @@ async fn main() -> Result<()> {
     call_state_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     call_state_timer.tick().await;
     let mut last_hfp_call: Option<bool> = None;
-    // Only the host that owns the Buds advertises to the phone. Non-owners
-    // suppress their account advertisement so the phone sees one Auto Switch
-    // peer even when several Seuil hosts are online.
-    let mut local_ad_suppressed = false;
+    sync_advertiser_state(&coordinator, transport.advertiser_sender()).await;
+    let mut last_status: Option<status::RuntimeStatus> = None;
+    let mut last_status_write = Instant::now();
+    let mut advertiser_retry_at: Option<Instant> = None;
 
     // [FR-023] Refresh expiring tokens in the background without user action.
     spawn_token_refresh(
@@ -778,6 +884,7 @@ async fn main() -> Result<()> {
                             transport.stop().await;
                             transport_active = false;
                         }
+                        advertiser_retry_at = None;
                         lock_or_recover(&dial.attempts).clear();
                     }
                     LifecycleEvent::Resume | LifecycleEvent::PoweredOn => {
@@ -797,6 +904,8 @@ async fn main() -> Result<()> {
                                 let _ = advertiser_supervisor.on_power_event(event);
                             }
                             transport_active = true;
+                            sync_advertiser_state(&coordinator, transport.advertiser_sender())
+                                .await;
                             if let Some((event, psm)) = last_coc_target.clone()
                                 // [FR-009] Exactly one redial attempt follows a
                                 // wake, and only for an authentic phone
@@ -821,6 +930,7 @@ async fn main() -> Result<()> {
                             transport.stop().await;
                             transport_active = false;
                         }
+                        advertiser_retry_at = None;
                         lock_or_recover(&dial.attempts).clear();
                     }
                     LifecycleEvent::AdapterAvailable(adapter) => {
@@ -831,6 +941,8 @@ async fn main() -> Result<()> {
                             let _ =
                                 advertiser_supervisor.on_power_event(ble::PowerEvent::Reacquired);
                             transport_active = true;
+                            sync_advertiser_state(&coordinator, transport.advertiser_sender())
+                                .await;
                             if let Some((event, psm)) = last_coc_target.clone()
                                 && dial_authentic(&event, &cli.phone, &refresh_keys)
                             {
@@ -855,18 +967,34 @@ async fn main() -> Result<()> {
                 }
                 match advertiser_supervisor.on_advertiser_exit(exit) {
                     ble::SupervisorAction::WaitForPowerOn => {
+                        advertiser_retry_at = None;
                         info!("BLE advertiser is waiting for the next adapter power-on event");
                     }
                     ble::SupervisorAction::Restart => {
+                        advertiser_retry_at = None;
                         if restart_transport_with_backoff(&mut transport).await {
                             transport_active = true;
+                            sync_advertiser_state(&coordinator, transport.advertiser_sender())
+                                .await;
                         }
                     }
-                    ble::SupervisorAction::None => {}
+                    ble::SupervisorAction::None => {
+                        let retry_at = Instant::now() + Duration::from_secs(10);
+                        advertiser_retry_at = Some(retry_at);
+                        warn!(
+                            retry_in = ?retry_at.saturating_duration_since(Instant::now()),
+                            "BLE advertiser failed; scheduling a transport retry"
+                        );
+                    }
                 }
             }
             Some(mut ble_event) = ble_rx.recv() => {
                 if ble::is_peer_seuil_host(&ble_event) {
+                    debug!(
+                        address = %ble_event.address,
+                        streaming = ble::is_peer_seuil_host_streaming(&ble_event),
+                        "Peer Seuil host advertisement observed"
+                    );
                     if ble::is_peer_seuil_host_streaming(&ble_event) {
                         let effects = coordinator.on_peer_host_streaming(Instant::now());
                         if !effects.is_empty() {
@@ -1012,20 +1140,29 @@ async fn main() -> Result<()> {
                     )
                     .await;
                 }
-                let want_suppressed = coordinator.desired_advertising().buds.is_none();
-                if want_suppressed != local_ad_suppressed
-                    && let Some(tx) = transport.advertiser_sender()
-                    && tx
-                        .send(ble::AdvUpdate::Suppress(want_suppressed))
-                        .await
-                        .is_ok()
-                {
-                    local_ad_suppressed = want_suppressed;
-                    info!(
-                        suppressed = want_suppressed,
-                        "Multi-host advertisement suppression changed"
-                    );
+                if advertiser_retry_at.is_some_and(|retry_at| Instant::now() >= retry_at) {
+                    advertiser_retry_at = None;
+                    match transport.start().await {
+                        Ok(()) => {
+                            info!("BLE advertiser transport retry succeeded");
+                            sync_advertiser_state(&coordinator, transport.advertiser_sender())
+                                .await;
+                        }
+                        Err(error) => {
+                            advertiser_retry_at = Some(Instant::now() + Duration::from_secs(10));
+                            warn!("BLE advertiser transport retry failed: {error:#}");
+                        }
+                    }
                 }
+                write_runtime_status_if_changed(
+                    &cli,
+                    &coordinator,
+                    &transport,
+                    &command_channels,
+                    &mut last_status,
+                    &mut last_status_write,
+                    Instant::now(),
+                );
             }
             Some(media_event) = media_rx.recv() => {
                 handle_media_event(
@@ -1492,7 +1629,10 @@ const HFP_AG_UUID: &str = "0000111f-0000-1000-8000-00805f9b34fb";
 /// [FR-016] Only the peak-window verdict starts a handoff. MPRIS state is a
 /// secondary signal and never triggers on its own.
 fn is_playback_start(event: &media::MediaEvent) -> bool {
-    matches!(event, media::MediaEvent::AudioStarted { .. })
+    matches!(
+        event,
+        media::MediaEvent::AudioStarted { .. } | media::MediaEvent::GameFocus
+    )
 }
 
 /// Dispatches a coordinator-decided switch request to the phone channel(s).
@@ -1975,6 +2115,9 @@ async fn maybe_connect_coc(
             tasks: ctx.channel_tasks.clone(),
             reports: ctx.reports.clone(),
         };
+        // Report the channel before spawning its reader so an immediate close
+        // can never be delivered ahead of its connected report.
+        notify_channel_connected(&ctx.reports, address.clone());
         let peer = address.clone();
         let incoming = ctx.incoming.clone();
         let timeouts = ctx.timeouts;
@@ -1994,10 +2137,6 @@ async fn maybe_connect_coc(
             }
         });
         lock_or_recover(&ctx.channel_tasks).insert(address.clone(), task);
-        // [FR-031] Report the transport result losslessly; the coordinator
-        // decides any catch-up acquisition for playback started before this
-        // channel opened.
-        notify_channel_connected(&ctx.reports, address);
     });
 }
 
@@ -2603,6 +2742,7 @@ struct TransportSessions {
     epoch: u64,
     scan: Option<JoinHandle<()>>,
     advertiser: Option<(JoinHandle<()>, mpsc::Sender<ble::AdvUpdate>)>,
+    advertiser_status: ble::SharedAdvertiserSnapshot,
     ownership: Option<JoinHandle<()>>,
 }
 
@@ -2632,6 +2772,7 @@ impl TransportSessions {
             epoch: 0,
             scan: None,
             advertiser: None,
+            advertiser_status: Arc::new(std::sync::Mutex::new(ble::AdvertiserSnapshot::default())),
             ownership: None,
         }
     }
@@ -2639,6 +2780,14 @@ impl TransportSessions {
     /// Sender for audio and Buds advertisement updates, when advertising runs.
     fn advertiser_sender(&self) -> Option<mpsc::Sender<ble::AdvUpdate>> {
         self.advertiser.as_ref().map(|(_, sender)| sender.clone())
+    }
+
+    /// Latest advertiser runtime snapshot for diagnostics.
+    fn advertiser_snapshot(&self) -> ble::AdvertiserSnapshot {
+        self.advertiser_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Replaces the adapter after a Bluetooth session re-acquisition.
@@ -2668,15 +2817,26 @@ impl TransportSessions {
 
     /// Registers the MCF advertisement for the enrolled account.
     fn spawn_advertiser(&self) -> Option<(JoinHandle<()>, mpsc::Sender<ble::AdvUpdate>)> {
-        let fingerprint = self.fingerprint.clone()?;
+        let Some(fingerprint) = self.fingerprint.clone() else {
+            warn!("No account fingerprint available; BLE advertisement is disabled");
+            return None;
+        };
         let key_derivation = auth::ble_keys::BleKeyDerivation::new(fingerprint);
         let (tx, rx) = mpsc::channel::<ble::AdvUpdate>(8);
         let adapter = self.adapter.clone();
         let epoch = self.epoch;
         let exit_tx = self.advertiser_exit_tx.clone();
+        let advertiser_status = self.advertiser_status.clone();
         let task = tokio::spawn(async move {
             let backend = ble::BlueZAdvertisementBackend::new(adapter);
-            if let Err(exit) = ble::advertiser_task(backend, key_derivation, rx).await {
+            if let Err(exit) = ble::advertiser_task_with_status(
+                backend,
+                key_derivation,
+                rx,
+                Some(advertiser_status),
+            )
+            .await
+            {
                 error!(epoch, %exit, "BLE advertiser stopped");
                 if exit_tx.send((epoch, exit)).await.is_err() {
                     debug!(epoch, "BLE advertiser exit observer dropped");
@@ -2793,14 +2953,20 @@ async fn run_effects(
                 if let Some(tx) = &ctx.advertiser
                     && tx.send(ble::AdvUpdate::Audio(state)).await.is_err()
                 {
-                    debug!(?state, "BLE advertiser stopped; audio state not rendered");
+                    warn!(
+                        ?state,
+                        "BLE advertiser is not running; audio state not rendered"
+                    );
                 }
             }
             CoordinatorEffect::AdvertiseBuds(record) => {
                 if let Some(tx) = &ctx.advertiser
                     && tx.send(ble::AdvUpdate::Buds(record)).await.is_err()
                 {
-                    debug!("BLE advertiser stopped; Buds ownership record not rendered");
+                    warn!(
+                        owned = record.is_some(),
+                        "BLE advertiser is not running; Buds ownership record not rendered"
+                    );
                 }
             }
             CoordinatorEffect::StateAction(action) => {
@@ -2928,17 +3094,39 @@ async fn route_ready_after_pull(
     coordinator: &mut HandoffCoordinator,
     success: bool,
 ) -> bool {
-    if success {
-        refresh_profile_ownership(
-            ctx.adapter.as_ref(),
-            ctx.buds_address,
-            coordinator,
-            "a2dp-pull",
-        )
-        .await
-        .linux_holds_audio_profile()
-    } else {
-        false
+    if !success {
+        return false;
+    }
+    let ready = refresh_profile_ownership(
+        ctx.adapter.as_ref(),
+        ctx.buds_address,
+        coordinator,
+        "a2dp-pull",
+    )
+    .await
+    .linux_holds_audio_profile();
+    if ready && let Some(address) = ctx.buds_address {
+        let record = ble::BudsAdRecord {
+            adv_id: ble::coc_session::advertisement_id(address),
+            flags: ble::BUDS_AD_FLAGS_CONNECTED,
+        };
+        let effects = coordinator.advertise_buds_record(record, "a2dp-pull");
+        send_buds_advertisement(ctx, effects).await;
+    }
+    ready
+}
+
+async fn send_buds_advertisement(ctx: &EffectContext, effects: Vec<CoordinatorEffect>) {
+    for effect in effects {
+        if let CoordinatorEffect::AdvertiseBuds(record) = effect
+            && let Some(tx) = &ctx.advertiser
+            && tx.send(ble::AdvUpdate::Buds(record)).await.is_err()
+        {
+            warn!(
+                owned = record.is_some(),
+                "BLE advertiser is not running; Buds ownership record not rendered"
+            );
+        }
     }
 }
 
@@ -2948,13 +3136,17 @@ async fn refresh_after_teardown(
     torn_down: bool,
 ) {
     if torn_down {
-        let _ = refresh_profile_ownership(
+        let ownership = refresh_profile_ownership(
             ctx.adapter.as_ref(),
             ctx.buds_address,
             coordinator,
             "profiles-torn-down",
         )
         .await;
+        if !ownership.linux_holds_audio_profile() {
+            let effects = coordinator.clear_advertised_buds("profiles-torn-down");
+            send_buds_advertisement(ctx, effects).await;
+        }
     }
 }
 

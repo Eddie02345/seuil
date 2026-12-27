@@ -58,7 +58,10 @@ struct EnvRestore {
 
 impl EnvRestore {
     fn capture(keys: &[&'static str]) -> Self {
-        let saved = keys.iter().map(|&key| (key, std::env::var_os(key))).collect();
+        let saved = keys
+            .iter()
+            .map(|&key| (key, std::env::var_os(key)))
+            .collect();
         Self { saved }
     }
 }
@@ -220,7 +223,10 @@ fn start_monitor_with_stop_hold(
 }
 
 /// Collects events for `duration`, enforcing a silence budget when `quiet`.
-async fn collect(rx: &mut tokio::sync::mpsc::Receiver<MediaEvent>, duration: Duration) -> Vec<MediaEvent> {
+async fn collect(
+    rx: &mut tokio::sync::mpsc::Receiver<MediaEvent>,
+    duration: Duration,
+) -> Vec<MediaEvent> {
     let deadline = Instant::now() + duration;
     let mut events = Vec::new();
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -246,12 +252,98 @@ async fn silent_running_stream_never_becomes_activity() {
     let (mut rx, started) = start_monitor(&probe, &tap, default_settings());
     let events = collect(&mut rx, Duration::from_millis(1600)).await;
     assert!(
-        !events.iter().any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
         "a digitally silent RUNNING stream must not produce an AudioStarted edge, got {events:?}"
     );
     assert!(
         started.elapsed() >= Duration::from_millis(1600),
         "the monitor must have been given a full evaluation window"
+    );
+}
+
+// Gaming Mode: a running game holds its audio stream open even through silent
+// menus/loading gaps, so the stream must stay active without depending on a
+// fresh loud sample edge.
+#[tokio::test]
+async fn silent_game_role_stream_is_held_active() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = EnvRestore::capture(&[
+        "SEUIL_MEDIA_PROBE",
+        "SEUIL_MEDIA_TAP",
+        "SEUIL_GAMESCOPE_DISPLAY",
+    ]);
+    let dir = scratch_dir("silent-game");
+    let probe = always_running_probe(&dir, "Game", "Stream/Output/Audio");
+    let tap = trigger_tap(&dir); // silent throughout
+    let (mut rx, _) = start_monitor(&probe, &tap, default_settings());
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("a held game stream must become active")
+        .expect("channel must stay open");
+    assert!(
+        matches!(event, MediaEvent::AudioStarted { .. }),
+        "got {event:?}"
+    );
+}
+
+// System notification sounds must not trigger a media handoff even when loud.
+#[tokio::test]
+async fn notification_role_is_not_media_activity() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = EnvRestore::capture(&[
+        "SEUIL_MEDIA_PROBE",
+        "SEUIL_MEDIA_TAP",
+        "SEUIL_GAMESCOPE_DISPLAY",
+    ]);
+    let dir = scratch_dir("notification");
+    let probe = always_running_probe(&dir, "Notification", "Stream/Output/Audio");
+    let tap = quiet_tap(&dir);
+    let (mut rx, _) = start_monitor(&probe, &tap, default_settings());
+    let events = collect(&mut rx, Duration::from_millis(900)).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, MediaEvent::AudioStarted { .. })),
+        "notification role must stay inactive, got {events:?}"
+    );
+}
+
+// accessibility speech-dispatcher dummy stream stays listed permanently on
+// SteamOS but never produces audio; it must not trigger activity or tap noise.
+#[tokio::test]
+async fn speech_dispatcher_dummy_stream_is_ignored() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _restore = EnvRestore::capture(&[
+        "SEUIL_MEDIA_PROBE",
+        "SEUIL_MEDIA_TAP",
+        "SEUIL_GAMESCOPE_DISPLAY",
+    ]);
+    let dir = scratch_dir("speech-dummy");
+    let probe = write_script(
+        &dir,
+        "probe",
+        r#"cat <<'EOF'
+Sink Input #88
+	Corked: no
+	Mute: no
+	Volume: mono: 65536 / 100% / 0.00 dB
+	Properties:
+		application.name = "speech-dispatcher-dummy"
+		node.name = "speech-dispatcher-dummy"
+		media.class = "Stream/Output/Audio"
+EOF
+"#,
+    );
+    let tap = quiet_tap(&dir);
+    let (mut rx, _) = start_monitor(&probe, &tap, default_settings());
+    let events = collect(&mut rx, Duration::from_millis(900)).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, MediaEvent::AudioStarted { .. })),
+        "speech-dispatcher-dummy must be ignored, got {events:?}"
     );
 }
 
@@ -276,7 +368,10 @@ async fn stream_change_to_loud_settles_within_one_second_exactly_once() {
         .await
         .expect("a loud stream must eventually produce an AudioStarted edge")
         .expect("channel must stay open");
-    assert!(matches!(event, MediaEvent::AudioStarted { .. }), "got {event:?}");
+    assert!(
+        matches!(event, MediaEvent::AudioStarted { .. }),
+        "got {event:?}"
+    );
     let settle = flip.elapsed();
     assert!(
         settle <= Duration::from_secs(1),
@@ -287,11 +382,20 @@ async fn stream_change_to_loud_settles_within_one_second_exactly_once() {
     // not fabricate a duplicate start without an intervening stop.
     std::fs::remove_file(dir.join("loud")).unwrap();
     let events = collect(&mut rx, Duration::from_millis(1200)).await;
-    let stops = events.iter().filter(|e| matches!(e, MediaEvent::AudioStopped { .. })).count();
-    assert_eq!(stops, 1, "removing the loud samples must produce one stop, got {events:?}");
+    let stops = events
+        .iter()
+        .filter(|e| matches!(e, MediaEvent::AudioStopped { .. }))
+        .count();
+    assert_eq!(
+        stops, 1,
+        "removing the loud samples must produce one stop, got {events:?}"
+    );
     std::fs::write(dir.join("loud"), b"1").unwrap();
     let events = collect(&mut rx, Duration::from_millis(1600)).await;
-    let starts = events.iter().filter(|e| matches!(e, MediaEvent::AudioStarted { .. })).count();
+    let starts = events
+        .iter()
+        .filter(|e| matches!(e, MediaEvent::AudioStarted { .. }))
+        .count();
     assert_eq!(
         starts, 1,
         "re-adding loud samples must produce exactly one new start edge, got {events:?}"
@@ -386,12 +490,8 @@ async fn custom_stop_hold_controls_stop_settling_and_keeps_start_window() {
 #[tokio::test]
 async fn probe_override_path_runs_with_c_locale_without_language() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let _restore = EnvRestore::capture(&[
-        "LC_ALL",
-        "LANGUAGE",
-        "SEUIL_MEDIA_PROBE",
-        "SEUIL_MEDIA_TAP",
-    ]);
+    let _restore =
+        EnvRestore::capture(&["LC_ALL", "LANGUAGE", "SEUIL_MEDIA_PROBE", "SEUIL_MEDIA_TAP"]);
     let dir = scratch_dir("locale-probe");
     let snapshot = dir.join("probe-env.txt");
     let probe = write_script(&dir, "probe", &env_recording_body(&snapshot));
@@ -482,7 +582,9 @@ async fn communication_role_stream_is_excluded() {
     let (mut rx, _) = start_monitor(&probe, &tap, default_settings());
     let events = collect(&mut rx, Duration::from_millis(1600)).await;
     assert!(
-        !events.iter().any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
         "a communication-role stream must be excluded from media activity, got {events:?}"
     );
 }
@@ -498,7 +600,9 @@ async fn capture_class_stream_is_excluded() {
     let (mut rx, _) = start_monitor(&probe, &tap, default_settings());
     let events = collect(&mut rx, Duration::from_millis(1600)).await;
     assert!(
-        !events.iter().any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
         "a capture-class stream must be excluded from media activity, got {events:?}"
     );
 }
@@ -524,7 +628,9 @@ async fn custom_threshold_is_honored_over_the_default() {
     let (mut rx, _) = start_monitor(&probe, &tap, custom);
     let events = collect(&mut rx, Duration::from_millis(1500)).await;
     assert!(
-        !events.iter().any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
         "a -26 dBFS peak must stay inactive under a -20 dBFS threshold, got {events:?}"
     );
 
@@ -536,7 +642,10 @@ async fn custom_threshold_is_honored_over_the_default() {
         .await
         .expect("the same peak must be active under the default threshold")
         .expect("channel must stay open");
-    assert!(matches!(event, MediaEvent::AudioStarted { .. }), "got {event:?}");
+    assert!(
+        matches!(event, MediaEvent::AudioStarted { .. }),
+        "got {event:?}"
+    );
 }
 
 // [FR-018 | FR-NFR 2.18 Scenario "Probe tool absent"] GIVEN the probe command
@@ -581,8 +690,8 @@ echo '	State: RUNNING'
 echo '	Properties:'
 echo '		media.role = "music"'
 echo '		media.class = "Stream/Output/Audio"'
-"#
-        , marker.display()
+"#,
+            marker.display()
         ),
     );
     let tap = trigger_tap(&dir);
@@ -598,11 +707,15 @@ echo '		media.class = "Stream/Output/Audio"'
     tokio::time::sleep(Duration::from_millis(2300)).await;
     let events = collect(&mut rx, Duration::from_millis(2500)).await;
     assert!(
-        events.iter().any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
+        events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::AudioStarted { .. })),
         "after the hang clears, later ticks must resume and detect activity, got {events:?}"
     );
     assert!(
-        !events.iter().any(|e| matches!(e, MediaEvent::AudioStopped { .. })),
+        !events
+            .iter()
+            .any(|e| matches!(e, MediaEvent::AudioStopped { .. })),
         "a hung probe must not fabricate a stop edge, got {events:?}"
     );
     assert!(
@@ -638,8 +751,8 @@ echo '	State: RUNNING'
 echo '	Properties:'
 echo '		media.role = "music"'
 echo '		media.class = "Stream/Output/Audio"'
-"#
-        , marker.display()
+"#,
+            marker.display()
         ),
     );
     let tap = trigger_tap(&dir);
@@ -653,8 +766,14 @@ echo '		media.class = "Stream/Output/Audio"'
     let (mut rx, _) = start_monitor(&probe, &tap, settings);
     // Span the whole outage: healthy, outage, recovery.
     let events = collect(&mut rx, Duration::from_millis(4200)).await;
-    let starts = events.iter().filter(|e| matches!(e, MediaEvent::AudioStarted { .. })).count();
-    let stops = events.iter().filter(|e| matches!(e, MediaEvent::AudioStopped { .. })).count();
+    let starts = events
+        .iter()
+        .filter(|e| matches!(e, MediaEvent::AudioStarted { .. }))
+        .count();
+    let stops = events
+        .iter()
+        .filter(|e| matches!(e, MediaEvent::AudioStopped { .. }))
+        .count();
     assert_eq!(starts, 1, "exactly one start edge, got {events:?}");
     assert_eq!(
         stops, 0,

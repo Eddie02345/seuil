@@ -16,7 +16,7 @@ use serde::Serialize;
 use tokio::time::timeout;
 
 use crate::auth::Credentials;
-use crate::{Cli, auth, ble, config};
+use crate::{Cli, auth, ble, config, status};
 
 /// Upper bound on one probe that talks to D-Bus, BlueZ, or a helper tool.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -646,6 +646,47 @@ fn bluetoothd_experimental() -> Option<bool> {
     None
 }
 
+async fn systemctl_state(verb: &str) -> std::result::Result<(bool, String), String> {
+    let output = timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("systemctl")
+            .args(["--user", verb, SERVICE])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "systemctl did not answer within 2 s; is the user manager running?".to_string())?
+    .map_err(|error| format!("could not run systemctl: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let state = if stdout.is_empty() {
+        String::from_utf8_lossy(&output.stderr).trim().to_string()
+    } else {
+        stdout
+    };
+    Ok((output.status.success(), state))
+}
+
+fn runtime_status_suffix() -> String {
+    let Some(runtime) = status::read_runtime_status() else {
+        return String::new();
+    };
+    if !runtime.is_live(status::RuntimeStatus::now_secs()) {
+        return String::new();
+    }
+    format!(
+        "; runtime: audio={} owner={} advertiser={} carrier={} phone_channels={} (run `seuil status`)",
+        runtime.audio,
+        if runtime.buds_owned { "yes" } else { "no" },
+        if runtime.advertiser_registered {
+            "registered"
+        } else {
+            "cleared"
+        },
+        runtime.advertiser_carrier.as_deref().unwrap_or("none"),
+        runtime.command_channels
+    )
+}
+
 async fn probe_user_unit() -> CheckLine {
     if !command_available("systemctl") {
         return CheckLine::warn(
@@ -653,40 +694,41 @@ async fn probe_user_unit() -> CheckLine {
             format!("systemctl is not installed; cannot read whether {SERVICE} is enabled"),
         );
     }
-    let output = timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new("systemctl")
-            .args(["--user", "is-enabled", SERVICE])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    match output {
-        Ok(Ok(output)) => {
-            let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if output.status.success() {
-                CheckLine::pass("user-unit", format!("{SERVICE} is {state}"))
-            } else {
-                let mut reason = state;
-                if reason.is_empty() {
-                    reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                }
-                if reason.is_empty() {
-                    reason = format!("systemctl exited with {}", output.status);
-                }
+    let enabled = systemctl_state("is-enabled").await;
+    let active = systemctl_state("is-active").await;
+    match (enabled, active) {
+        (Ok((enabled_ok, enabled_state)), Ok((active_ok, active_state))) => {
+            if active_ok {
+                let enablement = if enabled_ok {
+                    enabled_state
+                } else {
+                    format!("enabled={enabled_state}")
+                };
+                CheckLine::pass(
+                    "user-unit",
+                    format!(
+                        "{SERVICE} is {active_state} ({enablement}){}",
+                        runtime_status_suffix()
+                    ),
+                )
+            } else if enabled_ok {
                 CheckLine::warn(
                     "user-unit",
                     format!(
-                        "{SERVICE} is not enabled ({reason}); run `seuil setup` in Desktop Mode"
+                        "{SERVICE} is enabled but not active ({active_state}); start it with                          `systemctl --user start {SERVICE}` and inspect                          `journalctl --user -u {SERVICE} -n 100 --no-pager`{}",
+                        runtime_status_suffix()
+                    ),
+                )
+            } else {
+                CheckLine::warn(
+                    "user-unit",
+                    format!(
+                        "{SERVICE} is not enabled ({enabled_state}); run `seuil setup` in Desktop Mode"
                     ),
                 )
             }
         }
-        Ok(Err(error)) => CheckLine::warn("user-unit", format!("could not run systemctl: {error}")),
-        Err(_) => CheckLine::warn(
-            "user-unit",
-            "systemctl did not answer within 2 s; is the user manager running?".into(),
-        ),
+        (Err(error), _) | (_, Err(error)) => CheckLine::warn("user-unit", error),
     }
 }
 

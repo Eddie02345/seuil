@@ -731,6 +731,32 @@ impl HandoffCoordinator {
         effects
     }
 
+    /// Clears the advertised type-3 Buds record without changing the physical
+    /// connection observation. Used when teardown leaves only a residual ACL.
+    pub fn clear_advertised_buds(&mut self, reason: &str) -> Vec<CoordinatorEffect> {
+        if self.desired_buds.take().is_some() {
+            info!(reason, "Clearing advertised Buds ownership record");
+            vec![CoordinatorEffect::AdvertiseBuds(None)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Restores the advertised type-3 Buds record after a successful pull.
+    pub fn advertise_buds_record(
+        &mut self,
+        record: BudsAdRecord,
+        reason: &str,
+    ) -> Vec<CoordinatorEffect> {
+        if self.desired_buds != Some(record) {
+            self.desired_buds = Some(record);
+            info!(reason, "Advertising Buds ownership record");
+            vec![CoordinatorEffect::AdvertiseBuds(Some(record))]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Applies a profile-ownership observation and records ownership changes.
     pub fn observe_profile_ownership(
         &mut self,
